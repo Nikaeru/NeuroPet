@@ -15,9 +15,10 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from . import addon, platforms
 from .activities import COMMANDS, MENU
-from .ai import Provider, vision_error
+from .ai import vision_error
 from .assets import Pack, discover
 from .behavior import STYLES, Mind, choose_style
+from .connections import Connections
 from .desktop import Pet, robot
 from .dialogue import ALIASES, Initiative, Line, expressive, other, prompt, recipient, response
 from .habitat import Habitat
@@ -53,10 +54,16 @@ class DesktopApp(QObject):
         self.pack = Pack(self.cfg.pack)
         self.recordings = Recordings(self.pack)
         self.jobs = Jobs()
+        self.smoke = smoke
+        self.links = Connections(self.jobs, self.network_changed)
+        self.frame_rate = 0.0
+        self.frame_start = time.monotonic()
+        self.frames = 0
+        self.vision_waiting = False
         self.voices = Voices()
         self.speech = Player()
         self.mic = Recorder()
-        self.vision = Vision()
+        self.vision = Vision(self.scheduled_sample)
         self.vision_started = 0.0
         self.vision_manual = False
         self.vision.allowed = self.can_sample
@@ -99,6 +106,8 @@ class DesktopApp(QObject):
         p.submit.connect(self.submit)
         p.entry.textChanged.connect(self.draft_changed)
         p.probe.connect(self.probe)
+        p.reconnect.clicked.connect(self.reconnect)
+        p.self_check.clicked.connect(self.self_check)
         p.stop.clicked.connect(self.interrupt)
         p.pause_pair.clicked.connect(self.pause_pair)
         p.hush.clicked.connect(self.quiet)
@@ -195,6 +204,7 @@ class DesktopApp(QObject):
         self.remember.timeout.connect(self.extract)
         self.last = time.monotonic()
         self.configure(True)
+        self.links.configure(self.cfg, not smoke)
         self.plan.reset(self.last, self.cfg, self.minds)
         QGuiApplication.instance().screenRemoved.connect(self.recover)
         for screen in QGuiApplication.screens():
@@ -204,6 +214,8 @@ class DesktopApp(QObject):
         self.show_minds()
         p.show()
         self.stats()
+        if not smoke:
+            self.warm_voices()
 
     def welcome(self):
         self.panel.message("neuro", "Привет! Я Neuro. Мы с Эвил уже нашли себе местечко на твоём экране.")
@@ -308,7 +320,23 @@ class DesktopApp(QObject):
         self.interrupt()
         self.jobs.cancel("memory", "probe", "transcribe")
         self.mic.end(False)
-        self.jobs.start("unload", self.voices.close(), lambda *_: None)
+        self.jobs.cancel("self_check")
+        p.self_check.setText("Самопроверка")
+        p.check_result.setText("Самопроверка не использует экран и не воспроизводит звук.")
+        reset_voice = any(
+            getattr(self.cfg, key) != getattr(cfg, key)
+            for key in (
+                "pack",
+                "profile",
+                "voice",
+                "allow_cpu",
+                "cpu_engine",
+                "cpu_python",
+                "gpu_model",
+                "gpu_python",
+                "references",
+            )
+        )
         self.purge()
         memory_changed = cfg.memory != self.cfg.memory
         if memory_changed:
@@ -328,6 +356,9 @@ class DesktopApp(QObject):
             p.pack_changed(self.pack, cfg)
         p.voice_status(self.pack, cfg)
         self.configure()
+        self.links.configure(cfg, not self.smoke)
+        if reset_voice:
+            self.reload_voices()
         self.plan.reset(time.monotonic(), cfg, self.minds)
         p.status.setText(status)
         self.stats()
@@ -361,6 +392,133 @@ class DesktopApp(QObject):
             "Ключ удалён." if stored else "Ключ забыт в этой сессии. Системное хранилище недоступно."
         )
 
+    def network_changed(self) -> None:
+        if self.closed:
+            return
+        c = self.cfg
+        if not c.cloud:
+            self.panel.connection.setText(
+                "Автономно"
+                if not c.local_model or self.links.unavailable(c.local_url, c.local_model)
+                else "Локальный ИИ"
+            )
+        if self.vision.active and self.vision_safe():
+            waiting = self.links.unavailable(c.vision_url, c.vision_model)
+            if waiting != self.vision_waiting:
+                if waiting:
+                    self.jobs.cancel("vision")
+                self.vision_waiting = waiting
+                self.vision.previous = b""
+                self.reactions.failures = 0
+                state = (
+                    "Ожидание сервера"
+                    if waiting
+                    else ("Обзор" if c.vision_auto and c.mode == "normal" else "По запросу")
+                )
+                self.indicator.setText(f"●  {state}  ·  Пауза")
+                self.indicator.adjustSize()
+                area = (self.vision.screen or QGuiApplication.primaryScreen()).availableGeometry()
+                self.indicator.move(area.right() - self.indicator.width() - 16, area.top() + 12)
+                self.panel.vision_info.setText(
+                    "Нет связи. Снимки приостановлены."
+                    if waiting
+                    else "Связь восстановлена. Разрешение на обзор действует."
+                )
+        if not self.links.pending and self.panel.status.text() == "Проверяю локальные модели…":
+            self.panel.status.setText("Проверка завершена. Подробности в разделе «Диагностика».")
+        self.stats()
+
+    def warm_voices(self):
+        if self.closed or not self.voices.resident(self.cfg):
+            return
+
+        def ready(_, error):
+            if error:
+                self.last_voice = "Прогрев не завершён · проверьте настройки CPU"
+            self.stats()
+
+        self.jobs.start("warm", self.voices.warm(self.pack, copy.deepcopy(self.cfg)), ready)
+
+    def reload_voices(self):
+        self.jobs.cancel("warm")
+        self.jobs.start(
+            "unload", self.voices.close(), lambda *_: self.warm_voices() if not self.smoke else None
+        )
+
+    def self_check(self):
+        p = self.panel
+        if "self_check" in self.jobs.jobs:
+            self.jobs.cancel("self_check")
+            p.self_check.setText("Самопроверка")
+            p.check_result.setText("Проверка остановлена.")
+            return
+        cfg, pack = copy.deepcopy(self.cfg), self.pack
+        sample = vision_test_image() if cfg.vision_model else None
+        p.self_check.setText("Остановить проверку")
+        p.check_result.setText("Проверяю движение, голоса и локальные модели без доступа к экрану…")
+        self.links.check(force=True)
+
+        async def run():
+            from .ledges import Window, ledges
+            from .motion import Area
+            from .routes import Trail
+
+            area = Area(0, 0, 1800, 1000)
+            edges = ledges([Window(1, 900, 400, 1700, 800)], [area], 160)
+            t = Trail((80, 920), 160, area, edges)
+            target = next(e for e in edges if e.side == "top").at(1450)
+            t.arrive(target)
+            result = t.sample(t.time, edges)
+            checks = ["Движение · " + ("готово" if result and result[1] == target else "ошибка")]
+            for who in NAMES:
+                if cfg.voice == "off":
+                    msg = "звук отключён"
+                elif cfg.voice == "cpu" and not cfg.allow_cpu:
+                    msg = "CPU не разрешён"
+                else:
+                    sound = await self.voices.render(
+                        response(who, "preview"), pack, cfg, preview=True, private=True
+                    )
+                    msg = sound.source + (" · готово" if sound.wav else "")
+                checks.append(NAMES[who] + " · " + msg)
+            if cfg.local_model and not cfg.cloud:
+                try:
+                    api = self.links.provider(cfg.local_url, cfg.local_model)
+                    await api.reply(
+                        "neuro",
+                        prompt("neuro", "Be friendly.", None, "Приветствие", []),
+                        [],
+                        "Привет",
+                        lambda *_: None,
+                    )
+                    checks.append("Чат · готов")
+                except Exception:
+                    checks.append("Чат · нет корректного ответа")
+            if sample:
+                try:
+                    api = self.links.provider(
+                        cfg.vision_url, cfg.vision_model, vision_timeout=cfg.vision_timeout
+                    )
+                    ok = await api.test_vision(*sample)
+                    checks.append("Зрение · " + ("цвета распознаны" if ok else "цвета не совпали"))
+                except Exception:
+                    checks.append("Зрение · нет ответа")
+            return "\n".join(checks)
+
+        def finish(text, error):
+            p.self_check.setText("Самопроверка")
+            p.check_result.setText(text or "Проверка не завершена.")
+            self.stats()
+
+        self.jobs.start("self_check", run(), finish)
+
+    def reconnect(self):
+        self.links.check(force=True)
+        self.panel.status.setText(
+            "Проверяю локальные модели…" if self.links.pending else "Выберите локальную модель."
+        )
+        self.stats()
+
     def probe(self, kind: str):
         p = self.panel
         value = p.controls[kind + "_url"].text().strip()
@@ -369,7 +527,7 @@ class DesktopApp(QObject):
             if kind == "cloud" and not p.controls["cloud"].isChecked():
                 raise ValueError("Сначала выберите облачный режим.")
             key = (p.secret.text().strip() or self.secrets.get(value)) if kind == "cloud" else ""
-            provider = Provider(url, "", key=key, cloud=kind == "cloud")
+            provider = self.links.provider(url, "", key=key, cloud=kind == "cloud")
         except ValueError as exc:
             p.status.setText(str(exc))
             return
@@ -387,6 +545,10 @@ class DesktopApp(QObject):
             w.addItems(models)
             if old in models:
                 w.setCurrentText(old)
+            elif old:
+                w.setEditText(old)
+                p.status.setText("Выбранной модели нет в списке. Её имя сохранено.")
+                return
             elif len(models) == 1:
                 w.setCurrentIndex(0)
             p.status.setText(f"Моделей на сервере — {len(models)}. Выберите модель и нажмите «Применить».")
@@ -397,6 +559,11 @@ class DesktopApp(QObject):
         now = time.monotonic()
         dt = min(0.08, now - self.last)
         self.last = now
+        self.frames += 1
+        if now - self.frame_start >= 1:
+            self.frame_rate = self.frames / (now - self.frame_start)
+            self.frames = 0
+            self.frame_start = now
         self.habitat.poll(now)
         if not self.performance.active:
             self.performance.live.watch(now)
@@ -441,11 +608,59 @@ class DesktopApp(QObject):
             if c.windows
             else "выключены"
         )
+        action = self.performance.title if self.performance.active else ""
+        poses = {
+            "perch": "прогулка",
+            "hang": "вниз головой",
+            "wall": "подъём",
+            "roam": "пробежка",
+            "rest": "отдых",
+            "perimeter": "по краю экрана",
+            "landing": "посадка",
+            "hop": "прыжок",
+        }
+        activities = [
+            NAMES[k]
+            + " · "
+            + (
+                action
+                or (
+                    poses.get(self.habitat.singles[k].kind, "движение")
+                    if k in self.habitat.singles
+                    else "на окне"
+                    if k in self.habitat.rides
+                    else "говорит"
+                    if p.speaking
+                    else "отдыхает"
+                )
+            )
+            for k, p in self.pets.items()
+        ]
+        proc = self.voices.process
+        engine = "не загружен"
+        ready = set()
+        if proc and proc.returncode is None and (identity := self.voices.identity):
+            ready = self.voices.loaded_voices.copy()
+            engine = identity[1].upper()
+            try:
+                engine += f" · {psutil.Process(proc.pid).memory_info().rss / 1048576:.0f} МБ"
+            except psutil.Error:
+                pass
+        status = "загрузка" if "warm" in self.jobs.jobs else "по запросу"
+        voice_state = "    ".join(
+            name + " · " + ("готов" if k in ready else status) for k, name in NAMES.items()
+        )
         lines = [
+            "Локальный чат    " + self.links.describe(c.local_url, c.local_model),
+            "Модель зрения    " + self.links.describe(c.vision_url, c.vision_model),
+            f"Отрисовка    {self.frame_rate:.0f} кадров/с",
+            "    ".join(activities),
             f"Площадки на окнах    {windows}",
             f"Чат    {c.chat[1] or 'локальные реплики'}",
             f"Последний ответ    {self.last_ai}",
             f"Озвучка    {self.last_voice}",
+            f"Движок    {engine}    {voice_state}",
+            f"Очередь · {self.speech.queue_ms} мс    Подготовка · {self.speech.render_ms} мс    Старт · {self.speech.start_ms} мс",
             f"Последний вывод    {self.speech.output_name or 'нет звука'}",
             f"Зрение    {self.panel.vision_info.text()}",
             f"Ресурсы    {self.pack.report()}",
@@ -460,6 +675,7 @@ class DesktopApp(QObject):
     def tick(self):
         now = time.monotonic()
         p = self.panel
+        self.links.check()
         if "vision_test" in self.jobs.jobs:
             elapsed = int(now - self.vision_started)
             limit = p.controls["vision_timeout"].value()
@@ -531,6 +747,7 @@ class DesktopApp(QObject):
             or self.prepared
             or self.selecting_area
             or "vision" in self.jobs.jobs
+            or "self_check" in self.jobs.jobs
             or "transcribe" in self.jobs.jobs
         )
 
@@ -544,6 +761,8 @@ class DesktopApp(QObject):
         if "vision" in self.jobs.jobs:
             self.vision.previous = b""
             self.panel.vision_info.setText("Анализ прерван. Обзор остаётся включённым.")
+        if "self_check" in self.jobs.jobs:
+            self.self_check()
         self.jobs.cancel("chat", "tts", "vision", "transcribe")
         self.plan.reset(time.monotonic(), self.cfg, self.minds)
         self.pending = False
@@ -620,7 +839,7 @@ class DesktopApp(QObject):
         self.interrupt()
         self.purge()
         self.panel.show_memory(self.memory.all())
-        self.jobs.start("unload", self.voices.close(), lambda *_: None)
+        self.jobs.loop.call_soon_threadsafe(self.voices.cache.clear)
 
     def edit(self, idx):
         fact = next((r for r in self.memory.all() if r["id"] == idx), None)
@@ -646,6 +865,9 @@ class DesktopApp(QObject):
     def extract(self):
         if not self.cfg.memory or not self.cfg.local_model or not self.to_remember:
             return
+        if self.links.unavailable(self.cfg.local_url, self.cfg.local_model):
+            self.to_remember.clear()
+            return
         if self.busy or "memory" in self.jobs.jobs:
             self.remember.start(5000)
             return
@@ -655,7 +877,10 @@ class DesktopApp(QObject):
         rows = [text for scope, text in self.to_remember if scope == owner]
         revision = self.memory.revision
 
+        api = self.links.provider(self.cfg.local_url, self.cfg.local_model)
+
         def saved(facts, error):
+            self.links.report(api, error)
             self.to_remember = [item for item in self.to_remember if item[0] != owner]
             if not error and self.memory.revision == revision and self.cfg.memory:
                 for kind, text in facts:
@@ -664,7 +889,7 @@ class DesktopApp(QObject):
             if self.to_remember:
                 self.remember.start(500)
 
-        self.jobs.start("memory", Provider(self.cfg.local_url, self.cfg.local_model).extract(rows), saved)
+        self.jobs.start("memory", api.extract(rows), saved)
 
     def command(self, text, who, selected):
         s = ALIASES.sub("", text).strip()
@@ -806,7 +1031,14 @@ class DesktopApp(QObject):
         self.minds[who].event("thanks" if thanks else "user")
         self.show_minds()
         safe = not SENSITIVE.search(text)
-        if self.cfg.memory and self.cfg.local_model and safe and content and not thanks:
+        if (
+            self.cfg.memory
+            and self.cfg.local_model
+            and safe
+            and content
+            and not thanks
+            and not self.links.unavailable(self.cfg.local_url, self.cfg.local_model)
+        ):
             self.to_remember = (self.to_remember + [(selected, content)])[-8:]
             self.remember.start(12000)
         kind = (
@@ -840,7 +1072,9 @@ class DesktopApp(QObject):
     def discuss(self, topic: str, automatic=False):
         self.jobs.cancel("scene_variant")
         self.scope = "both"
-        self.offline_scene = not self.cfg.chat[1]
+        self.offline_scene = not self.cfg.chat[1] or (
+            not self.cfg.cloud and self.links.unavailable(*self.cfg.chat)
+        )
         requested = "auto" if automatic else self.panel.discussion_style.currentData()
         style = choose_style(self.minds, self.plan.last_style) if requested == "auto" else requested
         first = self.plan.lead(self.minds, style)
@@ -881,7 +1115,11 @@ class DesktopApp(QObject):
             self.prepare(line, query, event)
 
     def partial(self, seq, text):
-        if self.jobs.current("chat", seq) and not self.speaker:
+        if (
+            self.jobs.current("chat", seq)
+            and not self.speaker
+            and (self.cfg.voice == "off" or self.cfg.mode in ("silent", "game"))
+        ):
             self.panel.partial.setText(text)
             self.panel.partial.setVisible(bool(text))
 
@@ -894,17 +1132,23 @@ class DesktopApp(QObject):
         started = time.monotonic()
 
         def received(line, error):
+            if provider:
+                self.links.report(provider, error)
             self.panel.partial.hide()
             self.last_ai = (
                 f"{time.monotonic() - started:.1f} с"
                 if line
-                else ("Реплики" if not model else "Реплики · " + type(error).__name__)
+                else ("Реплики" if not provider else "Реплики · " + type(error).__name__)
             )
             self.panel.connection.setText(
                 ("Облако" if cfg.cloud else "Локальный ИИ") if line else "Автономно"
             )
             if user:
-                self.history.append({"role": "user", "content": query})
+                if line or not model:
+                    self.history.append({"role": "user", "content": query})
+                elif not cfg.cloud:
+                    self.to_remember.clear()
+                    self.revisit = False
                 if model and not line and self.plan.pair:
                     self.plan.reset(time.monotonic(), cfg, self.minds)
             if not line and not user:
@@ -935,12 +1179,15 @@ class DesktopApp(QObject):
                 return
             self.synth(line or fallback)
 
-        if not model:
+        provider = None
+        if not model or (not cfg.cloud and self.links.unavailable(url, model)):
             received(None, None)
             return
         memory = self.memory.recall(self.scope, query) if cfg.memory and not cfg.cloud else []
         system = prompt(who, cfg.personas[who], None if cfg.cloud else self.minds[who], event, memory)
-        provider = Provider(url, model, key=self.secrets.get(url) if cfg.cloud else "", cloud=cfg.cloud)
+        provider = self.links.provider(
+            url, model, key=self.secrets.get(url) if cfg.cloud else "", cloud=cfg.cloud
+        )
         if not self.speaker:
             self.panel.status.setText(NAMES[who] + " обдумывает ответ…")
         seq = self.jobs.serial + 1
@@ -974,6 +1221,8 @@ class DesktopApp(QObject):
 
         def ready(sound, error):
             self.pending = False
+            if preview == "gpu" and self.voices.resident(self.cfg) and not self.smoke:
+                self.warm_voices()
             sound = sound or Audio(source="Текст · " + type(error).__name__)
             self.last_voice = f"{sound.source} · {time.monotonic() - start:.1f} с"
             self.prepared = (line, sound)
@@ -1015,31 +1264,36 @@ class DesktopApp(QObject):
             self.panel.turn_info.setText(f"{label} · {self.plan.index} из {self.plan.total}")
             line = expressive(line, self.minds[who], self.plan.style)
         display = line.ru + ("\n" + line.en if self.cfg.language_en and line.en else "")
-        if not self.previewing:
-            if not self.private:
-                self.history.append({"role": "assistant", "content": f"{NAMES[who]}: {line.ru}"})
-                del self.history[:-12]
-                self.panel.message(who, line.ru, line.en if self.cfg.language_en else "")
-            if self.cfg.mode not in ("silent", "game"):
-                pet = self.pets[who]
-                pet.action(line.action, max(2.2, sound.ms / 1000), line.emotion)
-                pet.say(display)
-                if self.plan.total or self.private:
-                    partner = self.pets[other(who)]
-                    pet.face(partner)
-                    partner.listen(pet, max(2.3, sound.ms / 1000), self.minds[other(who)])
+
+        def display_line():
+            if self.private and not self.vision_safe():
+                return
+            if not self.previewing:
+                if not self.private:
+                    self.history.append({"role": "assistant", "content": f"{NAMES[who]}: {line.ru}"})
+                    del self.history[:-12]
+                    self.panel.message(who, line.ru, line.en if self.cfg.language_en else "")
+                if self.cfg.mode not in ("silent", "game"):
+                    pet = self.pets[who]
+                    pet.action(line.action, max(2.2, sound.ms / 1000), line.emotion)
+                    pet.say(display)
+                    if self.plan.total or self.private:
+                        partner = self.pets[other(who)]
+                        pet.face(partner)
+                        partner.listen(pet, max(2.3, sound.ms / 1000), self.minds[other(who)])
+            if self.plan.index < self.plan.total and not self.previewing:
+                self.next_turn()
+
         self.panel.status.setText(" · ".join([NAMES[who], self.last_voice]))
         if not sound.wav and not sound.file:
             duration = 600 if self.previewing else min(9500, max(2300, len(line.ru) * 65))
             sound = Audio(ms=duration)
-        self.speech.play(sound, self.cfg, who)
+        self.speech.play(sound, self.cfg, who, display_line)
         if self.speech.output_name and not self.speech.error:
             volume = self.cfg.volumes[who]
             self.panel.status.setText(
                 f"{NAMES[who]} · {self.last_voice} · {self.speech.output_name} · {volume}%"
             )
-        if self.plan.index < self.plan.total and not self.previewing:
-            self.next_turn()
 
     def end_private(self):
         if self.private:
@@ -1088,7 +1342,9 @@ class DesktopApp(QObject):
             else:
                 self.panel.status.setText("Нет расшифровки. Проверьте локальный сервер распознавания.")
 
-        self.jobs.start("transcribe", Provider(self.cfg.stt_url, self.cfg.stt_model).transcribe(wav), ready)
+        self.jobs.start(
+            "transcribe", self.links.provider(self.cfg.stt_url, self.cfg.stt_model).transcribe(wav), ready
+        )
 
     def vision_options_changed(self, *_):
         if self.vision.active:
@@ -1168,7 +1424,7 @@ class DesktopApp(QObject):
         try:
             if not model:
                 raise ValueError("Сначала выберите модель.")
-            client = Provider(p.controls["vision_url"].text(), model, vision_timeout=timeout)
+            client = self.links.provider(p.controls["vision_url"].text(), model, vision_timeout=timeout)
         except ValueError as exc:
             p.test_info.setText(str(exc))
             self.vision_checked.emit(False)
@@ -1178,6 +1434,8 @@ class DesktopApp(QObject):
         p.test_info.setText("Проверяю распознавание цветов без доступа к экрану…")
 
         def finish(ok, error):
+            if (client.base, client.model) == (endpoint(self.cfg.vision_url), self.cfg.vision_model):
+                self.links.report(client, error)
             p.test_sight.setText("Проверить зрение")
             elapsed = time.monotonic() - self.vision_started
             if error:
@@ -1270,6 +1528,7 @@ class DesktopApp(QObject):
         self.look_action.setEnabled(True)
         self.panel.vision_info.setText(f"Включено · {monitor} · {schedule}")
         self.panel.status.setText("Обзор включён до паузы или выхода.")
+        self.network_changed()
 
     def eventFilter(self, obj, event):
         if obj is self.indicator and event.type() in (QEvent.Type.Close, QEvent.Type.Hide):
@@ -1288,8 +1547,20 @@ class DesktopApp(QObject):
             return False
         return True
 
+    def scheduled_sample(self) -> None:
+        """Check model availability before touching the screen. Never queue a frame."""
+        if not self.can_sample(False):
+            return
+        token = self.indicator
+
+        def checked():
+            if token is self.indicator and self.vision.active and self.can_sample(False):
+                self.vision.automatic()
+
+        self.links.probe(self.cfg.vision_url, time.monotonic(), checked)
+
     def can_sample(self, force: bool) -> bool:
-        if not self.vision_safe():
+        if not self.vision_safe() or self.links.unavailable(self.cfg.vision_url, self.cfg.vision_model):
             return False
         return (
             not self.busy
@@ -1310,6 +1581,7 @@ class DesktopApp(QObject):
         )
 
     def disarmed(self):
+        self.vision_waiting = False
         self.jobs.cancel("vision")
         self.reactions.clear()
         if self.private:
@@ -1330,6 +1602,9 @@ class DesktopApp(QObject):
         if not self.vision.active:
             self.panel.select(5)
             self.panel.status.setText("Сначала включите обзор выбранного монитора.")
+            return
+        if self.links.unavailable(self.cfg.vision_url, self.cfg.vision_model):
+            self.panel.status.setText("Нет связи с моделью зрения. Снимки приостановлены.")
             return
         if question and SENSITIVE.search(question):
             self.panel.status.setText("Запрос пропущен. Уберите личные данные из вопроса.")
@@ -1353,6 +1628,7 @@ class DesktopApp(QObject):
     ) -> None:
         if (
             not self.vision_safe()
+            or self.links.unavailable(self.cfg.vision_url, self.cfg.vision_model)
             or self.busy
             or self.cfg.mode not in ("normal", "work")
             or self.mic.source
@@ -1360,7 +1636,7 @@ class DesktopApp(QObject):
             return
         who = self.reactions.speaker(selected)
         timeout = self.cfg.vision_timeout
-        client = Provider(self.cfg.vision_url, self.cfg.vision_model, vision_timeout=timeout)
+        client = self.links.provider(self.cfg.vision_url, self.cfg.vision_model, vision_timeout=timeout)
         self.vision_started = time.monotonic()
         self.vision_manual = manual
         self.jobs.cancel("memory", "scene_variant")
@@ -1377,6 +1653,10 @@ class DesktopApp(QObject):
 
         def seen(observation, error):
             if not self.vision_safe():
+                return
+            self.links.report(client, error)
+            if self.vision_waiting:
+                status("Нет связи с моделью зрения. Снимки приостановлены.")
                 return
             if error:
                 self.vision.previous = b""
@@ -1421,5 +1701,9 @@ class DesktopApp(QObject):
             p.hide()
         self.save_bonds()
         self.memory.db.close()
-        self.jobs.close(self.voices.close())
+
+        async def cleanup():
+            await asyncio.gather(self.voices.close(), self.links.pool.close())
+
+        self.jobs.close(cleanup())
         self.cfg.save(self.root)

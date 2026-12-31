@@ -213,11 +213,7 @@ class Runner:
         else:
             self.pos = (left, top + s - 2 * w - h)
             self.act("wall_down" if step > 0 else "wall" if step else "wall_hold", dt, -1)
-        if (
-            not self.cooldown
-            and math.dist(landing, self.pos) < self.r
-            and math.dist(self.pos, target) > self.r
-        ):
+        if not self.cooldown and math.dist(landing, self.pos) <= 1 and math.dist(self.pos, target) > self.r:
             goal = a.limit(target, self.r)
             self.jump = (
                 self.pos,

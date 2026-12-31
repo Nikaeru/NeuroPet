@@ -94,6 +94,8 @@ class Leg:
         t = elapsed / self.duration
         if self.snap:
             fraction = float(t >= 0.5)
+        elif self.pose == "jump" and self.lift:
+            fraction = t
         elif self.pose == "fall":
             fraction = t * t
         else:
@@ -108,7 +110,8 @@ class Leg:
             fraction /= 1 - edge
         x, y = (a + (b - a) * fraction for a, b in zip(self.source, self.target))
         y -= 4 * self.lift * t * (1 - t)
-        pose = "fall" if self.lift and t > 0.5 else self.pose
+        descending = self.target[1] - self.source[1] + 4 * self.lift * (2 * t - 1) > 0
+        pose = "fall" if self.lift and descending else self.pose
         return Frame((x, y), pose, self.direction, elapsed)
 
 

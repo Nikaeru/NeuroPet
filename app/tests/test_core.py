@@ -285,3 +285,90 @@ def test_addressing_both_characters_and_topic_rotation():
     plan.start(first="evil")
     assert plan.next().who == "evil"
     assert plan.next().who == "neuro"
+
+
+def test_cancel_drains_reply_preserves_priority_and_never_queues_lite(tmp_path, monkeypatch):
+    from neuropet.assets import Clip
+    from neuropet.dialogue import Line
+
+    pack, cfg = Pack(""), Settings(profile="quality", allow_cpu=True)
+    voices = Voices()
+    path = tmp_path / "test.wav"
+    path.write_bytes(voice_wave())
+    pack.clips["evil"]["Clip"] = Clip(path, "Clip")
+    calls = []
+
+    async def run():
+        busy, release = asyncio.Event(), asyncio.Event()
+
+        async def make(mode, pack, cfg, who, text):
+            calls.append(text)
+            if text == "Old":
+                busy.set()
+                await release.wait()
+            return voice_wave()
+
+        monkeypatch.setattr(voices, "_request", make)
+
+        def start(text, name):
+            return asyncio.create_task(voices.render(Line("evil", text, "Тест"), pack, cfg), name=name)
+
+        old = start("Old", "scene_variant")
+        await busy.wait()
+        old.cancel()
+        late = start("Later", "scene_variant")
+        scene = start("Next", "scene_audio")
+        user = start("Chat", "tts")
+        sound = await asyncio.wait_for(start("Clip", "tts"), 1)
+        assert sound.source == "Запись" and calls == ["Old"]
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await old
+        await asyncio.gather(user, scene, late)
+        assert calls == ["Old", "Chat", "Next", "Later"]
+        assert voices.loaded_voices == {"evil"}
+        assert all(key[1] != "Old" for key in voices.cache)
+        assert not voices.waiters and not voices.inflight
+        await voices.close()
+
+    asyncio.run(run())
+
+
+def test_stop_can_interrupt_a_slow_warmup_and_revoke(monkeypatch):
+    voices = Voices()
+
+    async def run():
+        started = asyncio.Event()
+
+        async def slow(*args):
+            started.set()
+            await asyncio.sleep(90)
+
+        monkeypatch.setattr(voices, "_request", slow)
+        pending = asyncio.create_task(voices.warm(Pack(""), Settings(profile="quality", allow_cpu=True)))
+        await started.wait()
+        await asyncio.wait_for(voices.close(), 1)
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert not voices.occupied and not voices.loaded_voices
+
+    asyncio.run(run())
+
+
+def test_loopback_pool_does_not_share_clients_with_other_servers_or_cloud():
+    from neuropet.ai import LocalClients
+
+    async def run():
+        pool = LocalClients()
+        a, b = Provider(LOCAL, "a"), Provider(LOCAL, "b", vision_timeout=220)
+        cloud = Provider("https://example.invalid", "cloud", cloud=True, key="secret")
+        a.pool = b.pool = cloud.pool = pool
+        async with a.connection() as chat, b.connection() as vision, cloud.connection() as private:
+            assert chat is vision and chat is not private
+            assert "authorization" not in chat.headers
+            assert await pool.get("http://127.0.0.1:12/v1") is not chat
+        assert private.is_closed and not chat.is_closed
+        await pool.close()
+        assert chat.is_closed
+
+    asyncio.run(run())

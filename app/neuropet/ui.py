@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import addon
+from . import __version__, addon
 from .activities import MENU
 from .behavior import STYLES, Mind
 from .desktop import ACCENT, PALE, robot
@@ -231,7 +231,7 @@ class Panel(QWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("root")
-        self.setWindowTitle("NeuroPet")
+        self.setWindowTitle(f"NeuroPet {__version__}")
         self.setWindowIcon(QIcon(robot("neuro")))
         self.setStyleSheet(CSS)
         self.resize(960, 720)
@@ -874,6 +874,11 @@ class Panel(QWidget):
     def build_stats(self):
         f = self.form()
         self.section(f, "Состояние компонентов")
+        self.reconnect = button("Переподключиться")
+        self.self_check = button("Самопроверка")
+        f.addRow(row(self.reconnect, self.self_check, None))
+        self.check_result = label("Проверка движения, голосов и сервера выполняется без снимков экрана.")
+        f.addRow(self.check_result)
         self.stats = label("", "")
         self.stats.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         f.addRow(self.stats)

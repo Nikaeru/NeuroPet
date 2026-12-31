@@ -26,6 +26,7 @@ class Jobs(QObject):
         seq = self.serial
 
         async def run():
+            asyncio.current_task().set_name(name)
             try:
                 result = await task
             except asyncio.CancelledError:

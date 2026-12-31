@@ -39,7 +39,17 @@ def check_cpu(app, desktop):
     player.level.connect(level)
     player.done.connect(finished)
     player.problem.connect(lambda *_: app.exit(4))
-    QTimer.singleShot(100, start_next)
+
+    def warmed(_, error):
+        if error or desktop.voices.loaded_voices != {"neuro", "evil"} or desktop.voices.idle:
+            app.exit(7)
+            return
+        if sys.stdout:
+            print(f"CPU warmup {time.monotonic() - started:.2f}s", flush=True)
+        start_next()
+
+    started = time.monotonic()
+    desktop.jobs.start("warm", desktop.voices.warm(desktop.pack, desktop.cfg), warmed)
     QTimer.singleShot(400000, lambda: app.exit(5))
 
 
@@ -78,6 +88,8 @@ def main():
                 cpu_engine=saved.cpu_engine,
                 cpu_python=saved.cpu_python,
                 allow_cpu=True,
+                profile="quality",
+                voice="cpu",
                 device=saved.device,
                 volumes={"neuro": 0, "evil": 0},
                 mode="work",
@@ -131,7 +143,8 @@ def main():
         pack_test = "--pack" in sys.argv
         if pack_test:
 
-            def muted(sound, cfg, who):
+            def muted(sound, cfg, who, caption):
+                caption()
                 if not (sound.wav or sound.file) or not desktop.recordings.scenes:
                     raise RuntimeError("English recordings unavailable")
                 if not all(p.sheet.get("idle") for p in desktop.pets.values()):

@@ -269,3 +269,15 @@ def test_reach_for_cookie_does_not_stack_the_pets_or_steal_an_offer():
     s.release((600, 160))
     s.advance(3.2, 0.02, m)
     assert s.owner == "evil" and s.pickup == "give"
+
+
+def test_long_chase_jump_starts_from_nearest_point_on_edge():
+    area = Area(0, 0, 2560, 1440)
+    runner = Runner(area, (100, 1376), 128)
+    for _ in range(500):
+        runner.chase((1300, 780), 0.02, True)
+        if runner.jump:
+            break
+    origin, target = runner.jump
+    assert origin == pytest.approx((1300, 1376), abs=1) and target == (1300, 780)
+    assert math.dist(origin, target) > 3 * runner.size

@@ -15,7 +15,8 @@ import time
 import wave
 from array import array
 from collections import OrderedDict
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .assets import Pack
@@ -37,6 +38,8 @@ class Audio:
     ms: int = 0
     levels: tuple = ()
     file: Path | None = None
+    queue_ms: int = 0
+    render_ms: int = 0
 
 
 def audio(data: bytes, source: str) -> Audio:
@@ -144,7 +147,11 @@ class EngineError(Exception):
 
 class Voices:
     def __init__(self):
-        self.lock = asyncio.Lock()
+        self.gate = asyncio.Condition()
+        self.waiters: list[tuple[int, int]] = []
+        self.serial = 0
+        self.occupied = False
+        self.inflight: asyncio.Task | None = None
         self.process = None
         self.identity = None
         self.cache = OrderedDict()
@@ -166,14 +173,36 @@ class Voices:
                 pass
             await proc.wait()
 
+    @asynccontextmanager
+    async def slot(self, priority: int):
+        """One pipe, FIFO within each priority. Never preempt a partially read reply."""
+        self.serial += 1
+        ticket = (priority, self.serial)
+        async with self.gate:
+            self.waiters.append(ticket)
+            try:
+                await self.gate.wait_for(lambda: not self.occupied and ticket == min(self.waiters))
+                self.occupied = True
+            finally:
+                self.waiters.remove(ticket)
+                self.gate.notify_all()
+        try:
+            yield
+        finally:
+            async with self.gate:
+                self.occupied = False
+                self.gate.notify_all()
+
     async def close(self):
-        async with self.lock:
+        if self.inflight:
+            self.inflight.cancel()
+        async with self.slot(-1):
             self.cache.clear()
             self.gpu_retry = 0
             await self._stop()
 
-    async def _request(self, mode: str, pack: Pack, cfg: Settings, who: str, text: str) -> bytes:
-        request = {"who": who, "text": text}
+    async def _request(self, mode: str, pack: Pack, cfg: Settings, who: str, text: str | None) -> bytes:
+        request = {"who": who, "text": text} if text is not None else {"who": who, "op": "warm"}
         if mode == "gpu":
             ref = pack.reference(who, cfg.references.get(who, ""))
             if not cfg.gpu_python or not cfg.gpu_model or not ref or not Path(cfg.gpu_model).is_dir():
@@ -230,9 +259,14 @@ class Voices:
                 if not re.fullmatch(r"[a-zA-Z0-9_]{1,60}", error):
                     error = "ошибка синтеза"
                 raise EngineError(error)
-            self.idle = asyncio.get_running_loop().call_later(
-                600, lambda: asyncio.create_task(self.close())
-            )
+            if mode != "cpu" or not self.resident(cfg):
+                self.idle = asyncio.get_running_loop().call_later(
+                    600, lambda: asyncio.create_task(self.close())
+                )
+            if text is None:
+                if result.get("ready") != who:
+                    raise EngineError("unexpected warmup response")
+                return b""
             return base64.b64decode(result["wav"])
         raise EngineError(f"движок завершился с кодом {await self.process.wait()}")
 
@@ -248,6 +282,41 @@ class Voices:
             return CPU_START_TIMEOUT
         return 90 if preview else SPEECH_TIMEOUT
 
+    @staticmethod
+    def resident(cfg: Settings) -> bool:
+        return cfg.profile == "quality" and cfg.voice == "cpu" and cfg.allow_cpu
+
+    async def exchange(
+        self, mode: str, pack: Pack, cfg: Settings, who: str, text: str | None, timeout: int
+    ) -> bytes:
+        async def read():
+            try:
+                data = await asyncio.wait_for(self._request(mode, pack, cfg, who, text), timeout)
+                self.loaded_voices.add(who)
+                return data
+            except (Exception, asyncio.CancelledError):
+                await self._stop()
+                raise
+
+        self.inflight = task = asyncio.create_task(read())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Discard this reply. Preserve a healthy worker on an ordinary interruption.
+            # Explicit close cancels the IO task itself, including on application shutdown.
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
+            self.inflight = None
+
+    async def warm(self, pack: Pack, cfg: Settings) -> None:
+        if not self.resident(cfg):
+            return
+        for who in ("neuro", "evil"):
+            async with self.slot(3):
+                if self.timeout("cpu", who, False) == CPU_START_TIMEOUT:
+                    await self.exchange("cpu", pack, cfg, who, None, CPU_START_TIMEOUT)
+
     async def render(self, line: Line, pack: Pack, cfg: Settings, preview=False, private=False) -> Audio:
         if cfg.voice == "off":
             return Audio()
@@ -256,15 +325,21 @@ class Voices:
         text = re.sub(r"\([^)]*\)|\*[^*]*\*", " ", line.en).strip()
         who = line.who
         key = (who, text, cfg.voice, str(pack.root), cfg.references.get(who))
-        async with self.lock:
-            if not preview and not private and key in self.cache:
-                return self.cache[key]
-            clip = pack.clips[who].get(line.en) or pack.clips[who].get(text)
-            if not preview and clip:
-                try:
-                    return await recording(clip.path)
-                except OSError:
-                    pass
+        queued = time.monotonic()
+        clip = pack.clips[who].get(line.en) or pack.clips[who].get(text)
+        if not preview and clip:
+            try:
+                result = await recording(clip.path)
+                return replace(result, render_ms=round((time.monotonic() - queued) * 1000))
+            except OSError:
+                pass
+        if not preview and not private and key in self.cache:
+            return replace(self.cache[key], queue_ms=0, render_ms=0)
+        priority = {"scene_audio": 1, "scene_variant": 2, "self_check": 3}.get(
+            asyncio.current_task().get_name(), 0
+        )
+        async with self.slot(priority):
+            started = time.monotonic()
             failed = []
             for mode in ["gpu", "cpu"] if cfg.voice == "gpu" else ["cpu"]:
                 if mode == "gpu" and not preview and time.monotonic() < self.gpu_retry:
@@ -272,19 +347,19 @@ class Voices:
                     continue
                 timeout = self.timeout(mode, who, preview)
                 try:
-                    data = await asyncio.wait_for(self._request(mode, pack, cfg, who, text), timeout)
+                    data = await self.exchange(mode, pack, cfg, who, text, timeout)
                     output = audio(data, ("GPU → " if failed else "") + mode.upper())
-                    self.loaded_voices.add(who)
+                    output = replace(
+                        output,
+                        queue_ms=round((started - queued) * 1000),
+                        render_ms=round((time.monotonic() - started) * 1000),
+                    )
                     if not private and not failed and not preview:
                         self.cache[key] = output
                         if len(self.cache) > 16:
                             self.cache.popitem(last=False)
                     return output
-                except asyncio.CancelledError:
-                    await self._stop()
-                    raise
                 except Exception as ex:
-                    await self._stop()
                     details = {
                         FileNotFoundError: "нет файлов",
                         PermissionError: "нужно разрешение",

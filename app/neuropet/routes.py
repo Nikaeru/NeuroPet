@@ -20,6 +20,8 @@ class Trail(Track):
         self.area = area
         self.edges = edges
         self.stops: dict[int, Anchor] = {}
+        self.flights: dict[int, tuple[Point, Point]] = {}
+        self.race = False
         if anchor:
             self.stops[0] = anchor
 
@@ -33,6 +35,90 @@ class Trail(Track):
         if at:
             self.stops[len(self.legs)] = at
 
+    def bridges(self, here: Ledge, goal: Ledge, limit: float) -> list[Ledge]:
+        """Fewest intermediate visible roofs, without adding climbs to a walking route."""
+        paths = {here: []}
+        candidates = [
+            e
+            for e in self.edges
+            if e.area == here.area and e.side == "top" and e.handle not in (here.handle, goal.handle)
+        ]
+        pending = [here]
+        for edge in pending:
+            for dest in (goal, *candidates):
+                if dest in paths:
+                    continue
+                takeoff = edge.point(edge.nearest(dest.point(dest.at(dest.lo))))
+                if math.dist(takeoff, dest.point(dest.nearest(takeoff))) > limit:
+                    continue
+                if dest == goal:
+                    return paths[edge]
+                paths[dest] = [*paths[edge], dest]
+                pending.append(dest)
+        return []
+
+    def arrive(self, target: Anchor, *, race: bool = False, pace: float = 1.0, facing: int = 0) -> None:
+        """Walk to the takeoff point. Only a vertical jump from the floor can exceed the range."""
+        self.race |= race
+        edge = resolve(target, self.edges)
+        assert edge is not None
+        dest = edge.point(target)
+        limit = self.size * (3 if race else 2)
+        here = resolve(self.anchor, self.edges) if self.anchor else None
+        if here:
+            approach = here.nearest(dest)
+            if here != edge and math.dist(here.point(approach), dest) > limit:
+                # The requested seat can be far beyond the nearest safe landing.
+                near = edge.nearest(here.point(approach))
+                if math.dist(here.point(approach), edge.point(near)) <= limit:
+                    self.arrive(near, race=race, pace=pace, facing=facing)
+                    self.arrive(target, race=race, pace=pace)
+                    return
+                bridges = self.bridges(here, edge, limit)
+                if bridges:
+                    for via in bridges:
+                        self.arrive(via.nearest(self.point), race=race, pace=pace)
+                    self.arrive(target, race=race, pace=pace, facing=facing)
+                    return
+            if here == edge or math.dist(here.point(approach), dest) <= limit:
+                pt = here.point(approach)
+                wall = not here.horizontal
+                pose = (
+                    ("wall" if pt[1] < self.point[1] else "wall_down")
+                    if wall
+                    else ("ceiling" if here.side == "bottom" else "dash" if race else "walk")
+                )
+                side = (1 if here.side == "left" else -1) if wall else 0
+                self.travel(approach, pose, direction=side)
+                if here == edge:
+                    return
+            else:
+                self.descend()
+                here = None
+        floor = self.area.floor(self.size / 2)
+        if not here and abs(self.point[1] - floor) > 0.5 and math.dist(self.point, dest) > limit:
+            self.descend()
+        if not here and abs(self.point[1] - floor) < 0.5:
+            dx = dest[0] - self.point[0]
+            max_dx = math.sqrt(max(0.0, limit**2 - (dest[1] - floor) ** 2))
+            if abs(dx) > min(max_dx, self.size * 0.75):
+                run = "dash" if abs(dx) > self.size * 2 or race else "run"
+                self.go((dest[0], floor), run)
+        launch = self.point
+        direction = facing or (1 if dest[0] >= launch[0] else -1)
+        distance = math.dist(launch, dest)
+        self.hold(
+            "sit" if not here or here.side == "top" else "ceiling_hold" if here.horizontal else "wall_hold",
+            0.12,
+            (1 if here.side == "left" else -1) if here and not here.horizontal else direction,
+        )
+        self.travel(target, "jump", max(0.38, math.sqrt(distance / (self.size * 2.7))) * pace, direction)
+        self.hold(
+            "sit" if edge.side == "top" else "ceiling_hold" if edge.horizontal else "wall_hold",
+            0.14,
+            (1 if edge.side == "left" else -1) if not edge.horizontal else direction,
+        )
+
     def travel(
         self, target: Anchor | Point, pose: str = "jump", duration: float | None = None, direction: int = 0
     ) -> None:
@@ -45,7 +131,7 @@ class Trail(Track):
         distance = math.dist(self.point, point)
         lift = 0
         if pose == "jump":
-            lift = min(self.size * 0.85, max(self.size * 0.28, distance * 0.23))
+            lift = self.size * 0.27 + abs(point[1] - self.point[1]) * 0.32
             duration = duration or max(0.42, math.sqrt(distance / (self.size * 2.7)))
         self.go(point, pose, duration, direction, lift=lift)
         if isinstance(target, Anchor):
@@ -74,6 +160,71 @@ class Trail(Track):
         self.area = stage
         return True
 
+    def retarget(self, time: float, current: Point, edges: list[Ledge]) -> float:
+        """Replace an unsafe takeoff with a new approach from the last displayed position."""
+        for i, leg in enumerate(self.legs):
+            if leg.start + leg.duration > time:
+                break
+        if leg.pose != "jump" or not (target := self.stops.get(i + 1)):
+            return 0.0
+        edge = resolve(target, edges)
+        if not edge or edge.area != self.area:
+            return 0.0
+        old = self.flights.get(i)
+        dest = edge.point(target)
+        launch = self.stops.get(i) if not old else None
+        support = resolve(launch, edges) if launch else None
+        if old:
+            if math.dist(old[1], dest) <= self.size * 0.12:
+                return 0.0
+        else:
+            origin = support.point(launch) if support else leg.source
+            safe = math.dist(origin, dest) <= self.size * (3 if self.race else 2)
+            vertical = (
+                abs(origin[0] - dest[0]) < 0.5 and abs(origin[1] - self.area.floor(self.size / 2)) < 0.5
+            )
+            if (safe or vertical) and (not launch or support):
+                return 0.0
+        # Keep the remaining choreography and its relative anchors, delaying it by the detour.
+        fresh = Trail(
+            current, self.size, self.area, edges, launch if launch and resolve(launch, edges) else None
+        )
+        if old or (launch and not support):
+            fresh.descend()
+        fresh.arrive(target, race=self.race)
+        if fresh.time < 0.001:
+            fresh.hold("sit", 0.15, leg.direction)
+        shift = max(0.0, time + fresh.time - leg.start - leg.duration)
+        fresh.hold("sit", leg.start + leg.duration + shift - time - fresh.time, leg.direction)
+        self.legs = [replace(item, start=item.start + time) for item in fresh.legs] + [
+            replace(item, start=item.start + shift) for item in self.legs[i + 1 :]
+        ]
+        self.stops = {
+            **fresh.stops,
+            **{j - i - 1 + len(fresh.legs): a for j, a in self.stops.items() if j > i},
+        }
+        self.flights.clear()
+        self.time += shift
+        self.edges = edges
+        return shift
+
+    def wait_at(self, when: float, seconds: float) -> None:
+        """Wait on the current ledge before the first synchronised gesture."""
+        for i, leg in enumerate(self.legs):
+            if leg.start >= when - 0.00001:
+                break
+        else:
+            return
+        from .motion import Leg
+
+        self.legs[i:] = [Leg(when, seconds, leg.source, leg.source, "idle", leg.direction)] + [
+            replace(item, start=item.start + seconds) for item in self.legs[i:]
+        ]
+        self.stops = {j + int(j > i): a for j, a in self.stops.items()}
+        if i in self.stops:
+            self.stops[i + 1] = self.stops[i]
+        self.time += seconds
+
     def sample(self, time: float, edges: list[Ledge]) -> tuple[Frame, Anchor | None] | None:
         """Recheck both ends of a moving leg, including its final landing."""
         for i, leg in enumerate(self.legs):
@@ -93,19 +244,44 @@ class Trail(Track):
             and a.handle == b.handle
             and source != dest
         ):
-            return None
+            # Adjacent screens may use different Qt origins and scales. Interpolate the
+            # physical offset only when the two visible portions actually meet.
+            left, right = sorted((source, dest), key=lambda e: e.at(e.lo).offset)
+            if (
+                left.area == right.area
+                or not left.seam
+                or not right.seam
+                or abs(left.at(left.hi).offset - right.at(right.lo).offset) > 1
+            ):
+                return None
+            local = replace(leg, source=(a.offset, 0), target=(b.offset, 0)).frame(time)
+            at = replace(a, offset=local.center[0])
+            on = resolve(at, edges)
+            if not on:
+                return None
+            return replace(local, center=on.point(at)), at
         if surface:
             leg = replace(
                 leg,
                 source=source.point(a) if source else leg.source,
                 target=dest.point(b) if dest else leg.target,
             )
+        if leg.pose == "jump":
+            if dest and dest.area != self.area:
+                return None
+            # Never drag a pet through the air when the window moves after takeoff.
+            origin, goal = self.flights.setdefault(i, (leg.source, leg.target))
+            if math.dist(goal, leg.target) > self.size * 0.12:
+                return None
+            leg = replace(leg, source=origin, target=goal)
         frame = leg.frame(time)
         at = b if time >= leg.start + leg.duration else None
         if source and source == dest and leg.pose != "jump":
             at = source.nearest(frame.center)
-        if surface:
-            frame = replace(frame, center=surface.area.limit(frame.center, self.size / 2))
+        if surface and not at:
+            frame = replace(
+                frame, center=surface.area.limit(frame.center, 0 if surface.seam else self.size / 2)
+            )
         return frame, at
 
 
@@ -184,7 +360,7 @@ def solo(t: Trail, who: str, m: Mind, partner: Point, previous: str, climbing: b
             e, pts = random.choice(pool)
         start = min(pts, key=lambda a: math.dist(t.point, e.point(a)))
         if here != e:
-            t.travel(start)
+            t.arrive(start)
         end = max(pts, key=lambda a: math.dist(t.point, e.point(a)))
         x, y = e.point(end)
         if not e.horizontal:
@@ -243,6 +419,24 @@ class Outing:
     @property
     def cues(self) -> tuple[float, ...]:
         return (0, 1.3, self.start + 0.6, self.start + 2.6, self.finish, self.finish + 1)
+
+    def reroute(self, elapsed: float, positions: dict[str, Point], edges: list[Ledge]) -> None:
+        shifts = {k: t.retarget(elapsed, positions[k], edges) for k, t in self.tracks.items()}
+        delay = max(shifts.values())
+        if not delay:
+            return
+        if elapsed < self.start:
+            for k, t in self.tracks.items():
+                if delay > shifts[k]:
+                    t.wait_at(self.start, delay - shifts[k])
+            self.start += delay
+        self.finish += delay
+        if self.kind == "parkour":
+            arrivals = {k: t.legs[-1].start for k, t in self.tracks.items()}
+            self.finish = max(arrivals.values())
+            self.winner = min(arrivals, key=arrivals.get)
+            for k, t in self.tracks.items():
+                t.legs[-1] = replace(t.legs[-1], pose="dance" if k == self.winner else "sit")
 
     def gesture(self, who: str, elapsed: float, frame: Frame) -> Frame:
         if frame.pose != "rps":
@@ -318,14 +512,14 @@ def together(
             t.descend()
         if wall:
             if k == lead:
-                t.travel(roof.at(roof.lo + size if direction > 0 else roof.hi - size))
+                t.arrive(roof.at(roof.lo + size if direction > 0 else roof.hi - size))
             else:
-                t.travel(wall.at(wall.hi))
+                t.arrive(wall.at(wall.hi))
         elif roof:
             x = middle - direction * gap / 2
             if kind == "tour":
                 x = roof.lo if i == 0 else roof.hi
-            t.travel(roof.at(x))
+            t.arrive(roof.at(x))
         else:
             t.descend()
             t.go((middle - direction * gap / 2, stage.floor(size / 2)), "run")
@@ -369,9 +563,9 @@ def together(
             t.hold("idle", 1.1, direction)
             speed = random.uniform(0.85, 1.15)
             dest = second.at((second.lo + second.hi) / 2 - direction * size / 2)
-            t.travel(dest, "jump", 1.45 * speed)
+            t.arrive(dest, race=True, pace=speed)
             t.hold("sit", 0.36, direction)
-            t.travel(roof.at(middle - direction * gap / 2), "jump", 1.45 * speed)
+            t.arrive(roof.at(middle - direction * gap / 2), race=True, pace=speed)
             finishes[k] = t.time
         elif kind == "rps":
             t.hold("rps", len(hands) * ROUND, direction)

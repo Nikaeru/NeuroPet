@@ -13,6 +13,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QGuiApplication,
+    QImage,
     QLinearGradient,
     QPainter,
     QPen,
@@ -186,6 +187,31 @@ def png(path, flip):
     return pm
 
 
+@lru_cache(maxsize=1024)
+def contact(pose: Pose, right: bool, size: int, side: str) -> int:
+    """Distance from the PNG edge to a solid line of contact, ignoring isolated alpha flecks."""
+    pm = png(pose.right if right and pose.right else pose.image, right and not pose.right)
+    if pm.isNull():
+        return 0
+    im = (
+        pm.toImage()
+        .scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        .convertToFormat(QImage.Format.Format_RGBA8888)
+    )
+    width, height = im.width(), im.height()
+    alpha = bytes(im.constBits())[3::4]
+    threshold = max(3, round(size * 0.04))
+    for index in range(width if side == "wall" else height):
+        if side == "wall":
+            row = alpha[(width - 1 - index if right else index) :: width]
+        else:
+            y = index if side == "ceiling" else height - 1 - index
+            row = alpha[y * width : (y + 1) * width]
+        if sum(a > 160 for a in row) >= threshold:
+            return index
+    return 0
+
+
 def workarea(pos: QPoint, areas: list[QRect]) -> QRect:
     def dist(a):
         return (
@@ -287,6 +313,7 @@ class Pet(QWidget):
         self.pin = None
         self.stroke = Stroke()
         self.pose_index: int | None = None
+        self.contact_offset = QPoint()
         self.pat_pose = "blush"
         self.hand = QPoint()
         self.drag = False
@@ -393,7 +420,28 @@ class Pet(QWidget):
         x, y = frame.center
         if frame.pose == "dangle":
             y += self.foot_drop()
-        self.move(round(x - w / 2), round(y + self.size_px / 2 - h))
+        self.contact_offset = QPoint()
+        if not joined and not covered:
+            pose = self.pose(self.mode, frame.elapsed)
+            if pose:
+                right = self.direction > 0
+                if self.mode.startswith("wall"):
+                    self.contact_offset.setX(self.direction * contact(pose, right, w, "wall"))
+                elif self.mode.startswith("ceiling"):
+                    self.contact_offset.setY(-contact(pose, right, w, "ceiling"))
+                elif self.mode in (
+                    "sit",
+                    "idle",
+                    "walk",
+                    "run",
+                    "dash",
+                    "creep",
+                    "asleep",
+                    "drowsy",
+                    "sprawl",
+                ):
+                    self.contact_offset.setY(contact(pose, right, w, "feet"))
+        self.move(QPoint(round(x - w / 2), round(y + self.size_px / 2 - h)) + self.contact_offset)
         if joined:
             self.recover()
         if not covered:
@@ -402,14 +450,24 @@ class Pet(QWidget):
             self.position_bubble()
 
     def foot_drop(self) -> int:
-        return round(self.size_px * 19 / 128) if self.mode == "dangle" else 0
+        if self.mode != "dangle":
+            return 0
+        poses = self.sheet.get("dangle")
+        if poses and poses[0].anchor:
+            pm = png(poses[0].image, False)
+            if not pm.isNull():
+                return round(
+                    (pm.height() - poses[0].anchor[1]) * self.size_px / max(pm.width(), pm.height())
+                )
+        return round(self.size_px * 19 / 128)
 
     def release_scene(self):
         if self.covered:
             self.covered = False
             self.show()
-        if self.foot_drop():
-            self.move(self.x(), self.y() - self.foot_drop())
+        if self.foot_drop() or not self.contact_offset.isNull():
+            self.move(self.pos() - self.contact_offset - QPoint(0, self.foot_drop()))
+            self.contact_offset = QPoint()
         if self.width() != self.size_px:
             center = self.geometry().center().x()
             bottom = self.geometry().bottom()
@@ -546,13 +604,25 @@ class Pet(QWidget):
             h = round(pm.height() * ratio)
             lift = round(self.level * min(4, h * 0.03))
             if mode.startswith(("ceiling", "wall")):
-                # Align visible pixels to the surface, excluding transparent PNG margins.
-                ink = QRegion(pm.mask()).boundingRect() if pm.hasAlphaChannel() else pm.rect()
-                if not ink.isEmpty() and mode.startswith("ceiling"):
-                    pt.setY(-round(ink.top() * ratio))
-                    lift = 0
-                elif not ink.isEmpty():
-                    pt.setX(w - round((ink.right() + 1) * ratio) if right else -round(ink.left() * ratio))
+                if mode.startswith("ceiling"):
+                    pt.setY(0)
+                else:
+                    pt.setX(w - round(pm.width() * ratio) if right else 0)
+                lift = 0
+            elif mode in (
+                "sit",
+                "idle",
+                "walk",
+                "run",
+                "dash",
+                "creep",
+                "asleep",
+                "drowsy",
+                "sprawl",
+                "dangle",
+            ):
+                pt.setY(self.height() - h)
+                lift = 0
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.drawPixmap(QRect(pt.x(), pt.y() - lift, round(pm.width() * ratio), h), pm)
         p.end()
@@ -600,6 +670,7 @@ class Pet(QWidget):
         if diff.manhattanLength() < 6 and not self.drag:
             return
         self.drag = True
+        self.contact_offset = QPoint()
         self.pending_pat = False
         self.pose_index = None
         self.move(point - self.pin)

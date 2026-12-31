@@ -156,3 +156,44 @@ def test_separate_interactive_build_discovers_local_assets(tmp_path, monkeypatch
     for folder in ("app/dist", "app/dist/interactions", "app/dist/activities"):
         monkeypatch.setattr(platforms.sys, "executable", str(tmp_path / folder / "NeuroPet/NeuroPet.exe"))
         assert discover(*platforms.resource_roots()) == str(tmp_path / "NeuroPet")
+
+
+def test_only_authorised_quality_cpu_worker_stays_warm(tmp_path, monkeypatch):
+    root = tmp_path / "voice_engine/cpu_voice"
+    root.mkdir(parents=True)
+    for name in ("neuro.npz", "evil.npz", "bert.onnx"):
+        (root / name).touch()
+    worker = tmp_path / "warm.py"
+    worker.write_text(
+        "import sys,json\n"
+        "for raw in sys.stdin.buffer:\n"
+        " q=json.loads(raw)\n"
+        " assert set(q)=={'op','who'} and q['op']=='warm' and sys.argv[1]=='cpu'\n"
+        " print(json.dumps({'ready':q['who']}),flush=True)\n"
+    )
+    monkeypatch.setattr(speech, "WORKER", worker)
+    cfg = Settings(cpu_python=sys.executable)
+    voices, pack = Voices(), Pack(str(tmp_path))
+
+    async def run():
+        try:
+            for profile, voice, allow in [
+                ("balanced", "cpu", True),
+                ("quality", "gpu", True),
+                ("quality", "cpu", False),
+                ("quality", "off", True),
+            ]:
+                cfg.profile, cfg.voice, cfg.allow_cpu = profile, voice, allow
+                await voices.warm(pack, cfg)
+                assert voices.process is None
+            cfg.voice = "cpu"
+            await voices.warm(pack, cfg)
+            proc = voices.process
+            assert voices.loaded_voices == {"neuro", "evil"} and voices.idle is None
+            await voices.warm(pack, cfg)
+            assert voices.process is proc and proc.returncode is None and not voices.cache
+        finally:
+            await voices.close()
+        assert proc.returncode is not None and not voices.loaded_voices
+
+    asyncio.run(run())

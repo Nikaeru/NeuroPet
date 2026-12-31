@@ -45,13 +45,18 @@ class CPU:
         self.meaning = c.Meaning()
         self.voices = {}
 
+    def prepare(self, name):
+        if name not in ("neuro", "evil"):
+            raise ValueError("Unknown voice")
+        if name not in self.voices:
+            self.voices[name] = self.c.Voice(name)
+        return self.voices[name]
+
     def speak(self, q):
         import numpy as np
 
-        c, name = self.c, q["who"]
-        if name not in self.voices:
-            self.voices[name] = c.Voice(name)
-        voice = self.voices[name]
+        c = self.c
+        voice = self.prepare(q["who"])
         output = []
         for part in c.sentences(q["text"]):
             if not re.search("[A-Za-z0-9]", part):
@@ -109,7 +114,11 @@ def main():
                 q = json.loads(request)
                 if engine is None:
                     engine = GPU(sys.argv[2]) if sys.argv[1] == "gpu" else CPU(sys.argv[2], sys.argv[3])
-                result = {"wav": base64.b64encode(engine.speak(q)).decode("ascii")}
+                if q.get("op") == "warm" and isinstance(engine, CPU):
+                    engine.prepare(q["who"])
+                    result = {"ready": q["who"]}
+                else:
+                    result = {"wav": base64.b64encode(engine.speak(q)).decode("ascii")}
             except Exception as exc:
                 result = {"error": type(exc).__name__}
             out.write(json.dumps(result) + "\n")

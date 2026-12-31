@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 
 from . import outings
 from .activities import SCRIPTS, TITLES, pick_activity, reward
-from .ai import Provider
 from .desktop import desktop_areas
 from .dialogue import Line, other
 from .media import wayland
@@ -162,6 +161,7 @@ class Performance:
         self.kind, self.title = kind, title
         self.elapsed = 0.0
         self.index = 0
+        self.waiting_since = None
         self.lines = lines
         self.sounds = {}
         d.scope = "both"
@@ -169,7 +169,7 @@ class Performance:
         if lines:
             self.prepare()
 
-    def prepare(self) -> None:
+    def prepare(self, revised: bool = False) -> None:
         d = self.app
         cfg = copy.deepcopy(d.cfg)
         if not cfg.activity_voice or (self.live.mode and not cfg.interaction_talk):
@@ -179,13 +179,20 @@ class Performance:
         script, pack = list(self.lines), d.pack
         title = self.title
         key = self.kind, script[0].who
-        can_vary = bool(cfg.local_model and not cfg.cloud and len(script) in (4, 6))
+        can_vary = bool(
+            not revised
+            and cfg.local_model
+            and not cfg.cloud
+            and len(script) in (4, 6)
+            and not d.links.unavailable(cfg.local_url, cfg.local_model)
+        )
+        api = d.links.provider(cfg.local_url, cfg.local_model) if can_vary else None
         prepared = self.endings.pop(key, None) if can_vary else None
 
         # Never wait for generation before moving. Prepare clips sequentially
         # on the existing IO loop so they cannot compete for the same TTS worker.
         async def variation() -> tuple[list[Line], list[Audio]] | None:
-            lines = await Provider(cfg.local_url, cfg.local_model).activity_ending(title, script[:4])
+            lines = await api.activity_ending(title, script[:4])
             if not lines:
                 return None
             sounds = []
@@ -197,6 +204,8 @@ class Performance:
             return lines, sounds
 
         def variant_ready(result: tuple[list[Line], list[Audio]] | None, error: Exception | None):
+            if api and not prepared:
+                d.links.report(api, error)
             if not result:
                 return
             if self.index > 2 or not self.active:
@@ -208,6 +217,9 @@ class Performance:
 
         def queue(i: int) -> None:
             if not self.active:
+                return
+            if revised and i < len(script) and (i < self.index or i in self.sounds):
+                queue(i + 1)
                 return
             if prepared and i == 2:
                 variant_ready(prepared, None)
@@ -269,8 +281,17 @@ class Performance:
                     pet.tick(now, dt, d.minds[k], paused=True)
             done = True
         elif scene:
+            winner = scene.winner
             if not d.habitat.joint(scene, now, self.elapsed):
                 return
+            if scene.winner != winner:
+                self.lines[4:] = outings.dialogue(scene.kind, scene.lead, scene.winner, d.recordings.by_id)[
+                    4:
+                ]
+                for i in (4, 5):
+                    self.sounds.pop(i, None)
+                d.jobs.cancel("scene_audio", "scene_variant")
+                self.prepare(revised=True)
             if self.board:
                 remaining = max(0, math.ceil(scene.finish - self.elapsed))
                 self.board.display(
@@ -293,24 +314,33 @@ class Performance:
             return
         route = motion or scene
         due = route.cues[self.index] if route else 0
-        grace = 8 if self.kind == "result" else 0.75
-        if self.elapsed < due or (self.index not in self.sounds and self.elapsed < due + grace):
+        if self.elapsed < due:
             return
+        if self.index not in self.sounds:
+            if self.waiting_since is None:
+                self.waiting_since = max(due, self.elapsed - dt)
+            grace = 8 if self.kind == "result" else 3
+            if self.elapsed - self.waiting_since < grace:
+                return
+        self.waiting_since = None
         line = self.lines[self.index]
         sound = self.sounds.pop(self.index, Audio())
         self.index += 1
         d.speaker = line.who
         d.panel.turn_info.setText(f"{self.title} · {self.index} из {len(self.lines)}")
-        d.panel.message(line.who, line.ru, line.en if d.cfg.language_en else "")
-        if route:
-            d.history.append({"role": "assistant", "content": f"{NAMES[line.who]}: {line.ru}"})
-            del d.history[:-12]
-        d.pets[line.who].say(line.ru + ("\n" + line.en if d.cfg.language_en else ""))
+
+        def display_line():
+            d.panel.message(line.who, line.ru, line.en if d.cfg.language_en else "")
+            if route:
+                d.history.append({"role": "assistant", "content": f"{NAMES[line.who]}: {line.ru}"})
+                del d.history[:-12]
+            d.pets[line.who].say(line.ru + ("\n" + line.en if d.cfg.language_en else ""))
+
         d.last_voice = sound.source
         d.panel.status.setText(f"{NAMES[line.who]} · {sound.source}")
         if not (sound.wav or sound.file):
             sound = Audio(ms=min(7000, max(2000, len(line.ru) * 65)))
-        d.speech.play(sound, d.cfg, line.who)
+        d.speech.play(sound, d.cfg, line.who, display_line)
 
     def stop(self, completed: bool = False) -> None:
         d = self.app

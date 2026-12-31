@@ -5,7 +5,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtTest import QTest
 
@@ -31,11 +31,17 @@ def desktop(qt, tmp_path):
     qt.processEvents()
 
 
+def process_for(milliseconds: int):
+    # QTest's synchronous wait can block destruction of a Qt multimedia worker on Windows.
+    loop = QEventLoop()
+    QTimer.singleShot(milliseconds, loop.quit)
+    loop.exec()
+
+
 def wait(condition, timeout=2):
     end = time.monotonic() + timeout
     while not condition() and time.monotonic() < end:
-        QTest.qWait(20)
-        time.sleep(0.005)
+        process_for(20)
     assert condition()
 
 
@@ -64,7 +70,7 @@ def test_interaction(desktop, qt):
     d.speech.finish()
     assert d.speaker == "evil"
     d.submit("тише", "both")
-    QTest.qWait(100)
+    process_for(100)
     assert not d.busy and not d.plan.total
     d.clear_chat()
     assert not p.chat.toPlainText()
@@ -89,10 +95,10 @@ def test_cancel_stale_response(desktop, monkeypatch):
 
     monkeypatch.setattr(Provider, "reply", reply)
     d.submit("one", "neuro")
-    QTest.qWait(20)
+    process_for(20)
     d.submit("two", "evil")
     wait(lambda: d.speaker == "evil")
-    QTest.qWait(250)
+    process_for(250)
     assert "Ответ two" in d.panel.chat.toPlainText() and "Ответ one" not in d.panel.chat.toPlainText()
     d.remove(None)
     assert not d.history
@@ -333,7 +339,7 @@ def test_vision_settings_change_discards_pending_answer(sight, monkeypatch):
     wait(started.is_set)
     d.panel.controls["vision_auto"].setChecked(True)
     wait(cancelled.is_set)
-    QTest.qWait(60)
+    process_for(60)
     assert not d.vision.active and not d.indicator and not d.busy
     assert not d.private and all(not pet.bubble.text() for pet in d.pets.values())
 
@@ -400,7 +406,8 @@ def test_server_error_stays_local(desktop, monkeypatch):
     assert "А, это ты" in d.panel.chat.toPlainText()
     d.submit("Поговорите", "both")
     wait(lambda: d.prepared)
-    assert requests == [False, False]
+    assert requests == [False]
+    assert d.links.unavailable(d.cfg.local_url, "absent")
 
 
 def test_full_dialogue_over_loopback(desktop):
@@ -1564,3 +1571,235 @@ def test_shrinking_a_perch_separates_pair_then_releases_one(desktop):
     pair.advance(time.monotonic(), 0.05)
     assert not pair.active and set(h.rides) == {"neuro"}
     assert "evil" in h.singles and not h.singles["evil"].path.anchor
+
+
+def test_health_shared_probe_backoff_models_and_explicit_reconnect(desktop, monkeypatch):
+    from types import SimpleNamespace
+
+    from neuropet import connections
+
+    d = desktop
+    d.animation.stop()
+    d.second.stop()
+    d.cfg.local_model = "saved"
+    d.cfg.vision_model = "sight"
+    d.cfg.vision_url = d.cfg.local_url + "/"
+    replies = [None, None, None, None, None, ["sight"], ["sight", "saved"]]
+    now = 100.0
+    urls = []
+
+    async def probe(api):
+        urls.append(api.base)
+        assert not api.cloud and not api.headers
+        ids = replies.pop(0)
+        if ids is None:
+            raise ConnectionError
+        return ids
+
+    monkeypatch.setattr(Provider, "models", probe)
+    monkeypatch.setattr(connections, "time", SimpleNamespace(monotonic=lambda: now))
+    d.links.configure(d.cfg)
+    for delay in (3, 10, 30, 60, 60):
+        wait(lambda: not d.links.pending)
+        assert d.links.unavailable(d.cfg.vision_url, "sight")
+        assert "Сервер недоступен" in d.links.describe(*d.cfg.chat)
+        now += delay - 0.1
+        d.links.check()
+        assert not d.links.pending
+        now += 0.1
+        d.links.check()
+    wait(lambda: not d.links.pending)
+    assert not d.links.unavailable(d.cfg.vision_url, "sight")
+    assert "Модель недоступна" in d.links.describe(*d.cfg.chat)
+    d.panel.reconnect.click()
+    wait(lambda: not d.links.pending)
+    assert d.cfg.local_model == "saved" and not d.cfg.cloud
+    assert len(urls) == 7 and len(set(urls)) == 1 and not replies
+    assert "Подключено" in d.links.describe(*d.cfg.chat)
+
+
+@pytest.mark.parametrize("pause", ["stay", "manual", "hide", "locked"])
+def test_vision_recovery_keeps_only_live_consent(sight, monkeypatch, pause):
+    d = sight
+    d.cfg.local_model = d.cfg.vision_model
+    d.cfg.vision_auto = True
+    d.panel.load(d.cfg)
+    d.links.configure(d.cfg, False)
+    d.toggle_vision()
+    assert d.vision.timer.isActive() and d.can_sample(True)
+    d.vision.previous = b"old"
+    api = d.links.provider(*d.cfg.chat)
+    d.links.report(api, ConnectionError())
+    assert d.vision_waiting and not d.can_sample(True) and not d.can_sample(False)
+    assert d.vision.active and not d.vision.previous and "Ожидание" in d.indicator.text()
+    assert "Пауза" in d.indicator.text()
+    if pause == "manual":
+        d.indicator.click()
+    elif pause == "hide":
+        d.indicator.hide()
+    elif pause == "locked":
+        monkeypatch.setattr(platforms, "locked", lambda: True)
+
+    async def models(api):
+        return ["local-vlm"]
+
+    monkeypatch.setattr(Provider, "models", models)
+    d.links.check(force=True)
+    wait(lambda: not d.links.pending)
+    assert d.vision.active == (pause == "stay")
+    assert not d.vision.previous and not d.history and not d.to_remember
+    assert not d.vision_waiting and "vision" not in d.jobs.jobs
+    if d.vision.active:
+        assert d.can_sample(True) and "Обзор" in d.indicator.text()
+
+
+def test_check_uses_synthetic_input_and_never_plays_or_samples(desktop, monkeypatch):
+    d = desktop
+    d.cfg.local_model = d.cfg.vision_model = "local"
+    d.cfg.voice = "off"
+    d.links.configure(d.cfg, False)
+    d.history.append({"role": "user", "content": "private-test-message"})
+    seen = []
+
+    async def listed(api):
+        return ["local"]
+
+    async def vision(api, data, sequence):
+        assert not api.cloud and data.startswith(b"\xff\xd8") and len(sequence) == 4
+        seen.append("colors")
+        return True
+
+    async def reply(api, who, system, history, query, progress):
+        assert not history and not api.cloud and "private-test-message" not in system + query
+        seen.append("chat")
+        return Line(who, "Hi", "Привет")
+
+    monkeypatch.setattr(Provider, "models", listed)
+    monkeypatch.setattr(Provider, "test_vision", vision)
+    monkeypatch.setattr(Provider, "reply", reply)
+    monkeypatch.setattr(d.vision, "sample", lambda *_: pytest.fail("capture"))
+    monkeypatch.setattr(d.speech, "play", lambda *_: pytest.fail("playback"))
+    d.panel.self_check.click()
+    wait(lambda: not d.jobs.jobs)
+    assert seen == ["chat", "colors"] and not d.vision.active
+    assert "Движение · готово" in d.panel.check_result.text() and len(d.history) == 1
+
+
+def test_caption_delayed_until_audio_and_cancelled_when_interrupted(desktop, monkeypatch):
+    d = desktop
+    d.cfg.voice = "cpu"
+    d.cfg.local_model = "selected"
+    d.cfg.pair_replies = False
+
+    async def reply(api, who, system, history, query, progress):
+        progress("Предпросмотр")
+        return Line(who, "Hello", "Синхронно")
+
+    async def render(*args):
+        return Audio(wav=b"test", ms=500)
+
+    def buffer(sound, cfg, who, caption):
+        d.speech.caption = caption
+
+    monkeypatch.setattr(Provider, "reply", reply)
+    monkeypatch.setattr(d.voices, "render", render)
+    monkeypatch.setattr(d.speech, "play", buffer)
+    for cancel in (True, False):
+        d.submit("вопрос", "evil")
+        wait(lambda: d.speech.caption)
+        assert not d.panel.partial.isVisible() and "Синхронно" not in d.panel.chat.toPlainText()
+        if cancel:
+            d.interrupt()
+        d.speech.reveal()
+        assert ("Синхронно" in d.panel.chat.toPlainText()) != cancel
+
+
+def test_short_native_scan_failures_preserve_last_known_edges(desktop, monkeypatch):
+    from neuropet import habitat
+
+    h = windows_setup(desktop)
+    before = h.edges
+    h.native = True
+
+    def fail(*args):
+        raise OSError
+
+    monkeypatch.setattr(habitat, "scan", fail)
+    for index in range(3):
+        h.poll(time.monotonic() + 10 * index)
+        wait(lambda: "geometry" not in desktop.jobs.jobs)
+        assert h.edges == (before if index < 2 else [])
+
+
+def test_alpha_contact_ignores_outliers_and_preserves_position(desktop, tmp_path):
+    from neuropet.motion import Frame
+
+    d = desktop
+    h = windows_setup(d)
+    p = d.pets["evil"]
+    n = p.size_px
+    image = QImage(n, n, QImage.Format.Format_RGBA8888)
+    image.fill(Qt.GlobalColor.transparent)
+    for x in range(12, n - 12):
+        for y in range(8, n - 6):
+            image.setPixelColor(x, y, Qt.GlobalColor.red)
+    image.setPixelColor(0, 0, Qt.GlobalColor.red)
+    path = tmp_path / "test.png"
+    assert image.save(str(path))
+    for mode, direction, shift in [
+        ("wall", -1, (-12, 0)),
+        ("wall_hold", 1, (12, 0)),
+        ("ceiling", 1, (0, -8)),
+        ("sit", 1, (0, 6)),
+    ]:
+        p.sheet[mode] = [Pose(path)]
+        p.follow(Frame((300, 300), mode, direction, 0), 10)
+        assert p.contact_offset == QPoint(*shift)
+        assert h.position("evil") == pytest.approx((300, 300), abs=1)
+    p.release_scene()
+    assert p.contact_offset.isNull()
+
+
+def test_automatic_screen_check_precedes_capture_and_belongs_to_single_consent(sight, monkeypatch):
+    d = sight
+    d.animation.stop()
+    d.second.stop()
+    d.cfg.vision_auto = True
+    d.panel.load(d.cfg)
+    d.links.configure(d.cfg, False)
+    d.toggle_vision()
+    calls = []
+    monkeypatch.setattr(platforms, "idle_seconds", lambda: 5)
+    monkeypatch.setattr(d.panel, "isActiveWindow", lambda: False)
+    monkeypatch.setattr(d.vision, "sample", lambda: calls.append("synthetic"))
+    replies = [[], ["local-vlm"], ["local-vlm"], ["local-vlm"]]
+    proceed = threading.Event()
+
+    async def probe(api):
+        calls.append("models")
+        if len(calls) == 3:
+            while not proceed.is_set():
+                await asyncio.sleep(0.01)
+        return replies.pop(0)
+
+    monkeypatch.setattr(Provider, "models", probe)
+    d.vision.timer.timeout.emit()
+    wait(lambda: not d.links.pending)
+    assert d.vision_waiting and calls == ["models"]
+    d.vision.timer.timeout.emit()
+    assert not d.links.pending
+    d.reconnect()
+    wait(lambda: not d.links.pending)
+    assert not d.vision_waiting and calls == ["models"] * 2
+    d.vision.timer.timeout.emit()
+    d.vision.pause()
+    process_for(20)
+    d.toggle_vision()
+    proceed.set()
+    assert d.vision.active, d.panel.status.text()
+    wait(lambda: not d.links.pending)
+    assert d.vision.active and calls == ["models"] * 3, (d.panel.status.text(), calls)
+    assert d.can_sample(False), (d.busy, d.vision_waiting, d.cfg.vision_auto, d.jobs.jobs)
+    d.vision.timer.timeout.emit()
+    wait(lambda: not d.links.pending)
+    assert calls == ["models"] * 4 + ["synthetic"]

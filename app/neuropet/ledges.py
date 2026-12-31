@@ -45,6 +45,7 @@ class Ledge:
     lo: float
     hi: float
     length: float
+    seam: bool = False
 
     @property
     def horizontal(self) -> bool:
@@ -81,15 +82,30 @@ def resolve(a: Anchor, edges: list[Ledge]) -> Ledge | None:
     return None
 
 
-def ledges(windows: list[Window], areas: list[Area], size: int) -> list[Ledge]:
+def _neighbours(area: Area, areas: list[Area]) -> list[tuple[float, float, float, float]]:
+    """Project adjacent physical work areas into this screen's logical coordinates."""
+    result = []
+    for other in areas:
+        if other == area:
+            continue
+        x = area.x + (other.origin[0] - area.origin[0]) / area.scale
+        y = area.y + (other.origin[1] - area.origin[1]) / area.scale
+        result.append(
+            (x, y, x + other.width * other.scale / area.scale, y + other.height * other.scale / area.scale)
+        )
+    return result
+
+
+def ledges(windows: list[Window], areas: list[Area], size: int, *, crossing: bool = False) -> list[Ledge]:
     """Front to back. Subtract occluders from the full footprint and contact line."""
     result = []
     r = size / 2
     for area in areas:
         front = []
+        neighbours = _neighbours(area, areas) if crossing else []
         for window in windows:
             left, top, right, bottom = window.bounds(area)
-            if (
+            if not neighbours and (
                 right <= area.x
                 or left >= area.x + area.width
                 or bottom <= area.y
@@ -108,14 +124,38 @@ def ledges(windows: list[Window], areas: list[Area], size: int) -> list[Ledge]:
                         if horizontal
                         else (area.y, area.x, area.height, area.width)
                     )
-                    lo, hi = max(x, base) + r, min(x + w, end) - r
-                    if hi < lo or not y + r <= fixed <= y + h - r:
+                    # A footprint may straddle a real shared boundary, never a gap.
+                    low, high = x + r, x + w - r
+                    fits = y + r <= fixed <= y + h - r
+                    if not y <= fixed <= y + h:
                         continue
+                    for a, c, d, f in neighbours:
+                        if not horizontal:
+                            a, c, d, f = c, a, f, d
+                        if c <= fixed - r and f >= fixed + r:
+                            if abs(d - x) < 0.8:
+                                low = x
+                            if abs(a - x - w) < 0.8:
+                                high = x + w
+                        if not fits and (
+                            (fixed < y + r and abs(f - y) < 0.8)
+                            or (fixed > y + h - r and abs(c - y - h) < 0.8)
+                        ):
+                            low, high = max(low, a + r), min(high, d - r)
+                            fits = True
+                    lo, hi = max(low, base + r), min(high, end - r)
+                    if hi < lo or not fits:
+                        continue
+                    seam = lo < x + r or hi > x + w - r or not y + r <= fixed <= y + h - r
                     pieces = [(lo, hi)]
                     for a, c, d, f in front:
                         if not horizontal:
                             a, c, d, f = c, a, f, d
-                        if c >= fixed + r + 1 or f <= fixed - r - 1:
+                        # Include the strip of the frame where fingers or dangling feet overlap.
+                        inside = size * 0.15 if side == "top" else max(2, size * 0.065)
+                        if c >= fixed + r + (inside if side in ("top", "left") else 0) or f <= fixed - r - (
+                            inside if side in ("bottom", "right") else 0
+                        ):
                             continue
                         parts = []
                         for start, stop in pieces:
@@ -131,7 +171,7 @@ def ledges(windows: list[Window], areas: list[Area], size: int) -> list[Ledge]:
                             break
                     for start, stop in pieces:
                         result.append(
-                            Ledge(area, window.handle, side, base, fixed, start, stop, end - base - r)
+                            Ledge(area, window.handle, side, base, fixed, start, stop, end - base - r, seam)
                         )
             front.append((left, top, right, bottom))
             if (
@@ -164,7 +204,7 @@ def landing(
         if occupied and math.dist(occupied, dest) < size * 0.9:
             continue
         distance = math.dist(point, dest)
-        if lost and jumps and edge.handle != lost and distance <= size * 3 and y >= point[1] - size * 1.6:
+        if lost and jumps and edge.handle != lost and distance <= size * 2 and y >= point[1] - size * 1.6:
             choices.append((0, distance, a))
         elif abs(x - point[0]) <= 1 and y >= point[1] - 1:
             choices.append((1, distance, a))

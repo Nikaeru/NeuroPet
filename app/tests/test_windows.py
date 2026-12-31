@@ -62,7 +62,7 @@ def test_resize_and_moving_target_are_rechecked_until_landing():
     t.hold("dangle", 1, -1)
     moved = surfaces(Window(1, 100, 360, 600, 760))
     assert t.sample(0.5, edges)[0].pose == "jump"
-    assert t.sample(1.5, edges)[0].pose == "fall"
+    assert t.sample(1.9, edges)[0].pose == "fall"
     assert t.sample(2, moved)[0].center == (530, 290)
     assert t.sample(3, edges)[0].center == (850, 230)
     assert not t.sample(2, [])
@@ -228,3 +228,138 @@ def test_walk_cannot_cross_new_occlusion_but_jump_can_clear_it():
         else:
             assert t.sample(0.5, split)[1] is None
             assert t.sample(1, split)[1] == end
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_walk_up_to_gap_and_run_after_short_landing(race):
+    edges = surfaces(W, V)
+    a, b = [e for e in edges if e.side == "top"]
+    start = a.at(a.lo)
+    t = Trail(a.point(start), SIZE, A, edges, start)
+    t.arrive(b.at(b.hi), race=race)
+    jumps = [leg for leg in t.legs if leg.pose == "jump"]
+    assert len(jumps) == 1 and jumps[0].source == a.point(a.at(a.hi))
+    assert math.dist(jumps[0].source, jumps[0].target) <= SIZE * (3 if race else 2)
+    assert t.legs[0].pose == t.legs[-1].pose == ("dash" if race else "walk")
+    assert t.point == b.point(b.at(b.hi))
+
+
+@pytest.mark.parametrize("race,drop", [(False, True), (True, False)])
+def test_race_range_and_strictly_vertical_floor_exception(race, drop):
+    edges = surfaces(W, Window(2, 1180, 380, 1700, 800))
+    a, b = [e for e in edges if e.side == "top"]
+    start = a.at(a.lo)
+    t = Trail(a.point(start), SIZE, A, edges, start)
+    t.arrive(b.at(b.lo), race=race)
+    assert (t.legs[0].pose == "fall") == drop
+    (jump,) = [x for x in t.legs if x.pose == "jump"]
+    if drop:
+        assert jump.source == (jump.target[0], A.floor(SIZE / 2))
+        assert any(leg.pose == "dash" for leg in t.legs)
+    else:
+        assert 2 * SIZE < math.dist(jump.source, jump.target) <= 3 * SIZE
+
+
+@pytest.mark.parametrize("after_launch", [True, False])
+def test_replan_from_visible_position_when_launch_would_stretch(after_launch):
+    edges = surfaces(W)
+    t = Trail((110, 930), SIZE, A, edges)
+    target = edges[0].at(410)
+    t.arrive(target)
+    jump = next(leg for leg in t.legs if leg.pose == "jump")
+    at = jump.start + (0.12 if after_launch else 0.0)
+    current = t.sample(at, edges)[0].center if after_launch else jump.source
+    moved = surfaces(Window(1, 930, 200, 1630, 800))
+    assert t.retarget(at, current, moved) > 0
+    assert t.sample(at, moved)[0].center == pytest.approx(current)
+    for leg in t.legs:
+        if leg.pose == "jump":
+            assert leg.source == (leg.target[0], 930)
+    assert t.sample(t.time, moved)[0].center == resolve(target, moved).point(target)
+
+
+def test_all_anchors_remain_attached_across_real_seam_but_not_across_gap():
+    a, b = Area(0, 0, 2560, 1440), Area(2560, 0, 2560, 1440)
+
+    def roof(x, screens, cross=True):
+        return [
+            e
+            for e in ledges([Window(77, x, 420, x + 930, 1180)], screens, 184, crossing=cross)
+            if e.side == "top"
+        ]
+
+    at = roof(1600, [a, b])[0].at(2010)
+    for x in range(1600, 2701, 5):
+        e = resolve(at, roof(x, [a, b]))
+        assert e and e.point(at) == (x + 410, 328)
+    assert not resolve(at, roof(2150, [a, b], False))
+    assert not resolve(at, roof(2150, [a, Area(2570, 0, 2560, 1440)]))
+
+
+def test_walk_across_two_scales_requires_visible_strip_on_both_monitors():
+    w = Window(77, -800, 500, 700, 860)
+
+    def visible(*block):
+        return ledges([*block, w], [B, A], 100, crossing=True)
+
+    edges = visible()
+    a, b = [e for e in edges if e.side == "top"]
+    start, finish = a.at(-900), b.at(450)
+    t = Trail(a.point(start), 100, B, edges, start)
+    t.travel(finish, "walk", 3)
+    last = 0.0
+    for i in range(91):
+        frame, at = t.sample(i / 30, edges)
+        support = resolve(at, edges)
+        assert support and at.offset >= last and frame.center == support.point(at)
+        last = at.offset
+    assert not t.sample(1.5, visible(Window(12, -20, 370, 15, 570, False)))
+
+
+@pytest.mark.parametrize(
+    "side,block",
+    [
+        ("bottom", Window(99, 400, 702, 850, 728, False)),
+        ("right", Window(99, 960, 300, 979, 730, False)),
+        ("left", Window(99, 283, 300, 350, 730, False)),
+    ],
+)
+def test_covering_only_contact_line_still_removes_support(side, block):
+    edge = next(e for e in surfaces(W) if e.side == side)
+    at = edge.at((edge.lo + edge.hi) / 2)
+    assert not resolve(at, surfaces(block, W))
+    assert resolve(at, surfaces(W, block))
+
+
+def test_walk_and_two_short_hops_use_a_free_middle_roof_before_floor():
+    edges = surfaces(
+        Window(1, 10, 360, 470, 800), Window(2, 540, 415, 1070, 790), Window(3, 1160, 340, 1700, 800)
+    )
+    a, b, c = [e for e in edges if e.side == "top"]
+    start = a.at(a.lo)
+    t = Trail(a.point(start), SIZE, A, edges, start)
+    t.arrive(c.at(c.hi))
+    jumps = [leg for leg in t.legs if leg.pose == "jump"]
+    assert len(jumps) == 2 and all(math.dist(x.source, x.target) <= SIZE * 2 for x in jumps)
+    assert not any(x.pose == "fall" for x in t.legs)
+    assert {a.handle for a in t.stops.values()} == {1, 2, 3}
+    assert t.point == c.point(c.at(c.hi))
+
+
+def test_parkour_recalculates_winner_and_cues_after_a_detour(monkeypatch):
+    monkeypatch.setattr(random, "uniform", lambda *_: 1.0)
+    edges = surfaces(W, V)
+    event = scene("parkour", edges)
+    leader = event.winner
+    loser = next(k for k in event.tracks if k != leader)
+    trail = event.tracks[leader]
+    jump = next(leg for leg in reversed(trail.legs) if leg.pose == "jump")
+    at = jump.start + 0.15
+    positions = {k: t.sample(at, edges)[0].center for k, t in event.tracks.items()}
+    new = surfaces(Window(1, 80, 300, 780, 730), V)
+    finish = event.finish
+    event.reroute(at, positions, new)
+    assert event.finish > finish and event.cues[4] == event.finish
+    assert event.winner == loser and event.tracks[loser].legs[-1].pose == "dance"
+    assert event.tracks[leader].legs[-1].pose == "sit"
+    assert event.scores(finish) == (0, 0)

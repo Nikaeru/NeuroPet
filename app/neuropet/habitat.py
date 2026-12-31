@@ -33,8 +33,8 @@ class Solo:
     time: float = 0
 
 
-def scan(areas: list[Area], size: int) -> list[Ledge]:
-    return ledges(win_geometry.windows(), areas, size)
+def scan(areas: list[Area], size: int, panel: int = 0, crossing: bool = False) -> list[Ledge]:
+    return ledges(win_geometry.windows(panel), areas, size, crossing=crossing)
 
 
 class Habitat:
@@ -53,10 +53,17 @@ class Habitat:
         self.previous: dict[str, str] = {}
         self.next_scan = 0.0
         self.size = 128
+        self.failures = 0
+        self.previous_edges: list[Ledge] = []
+        self.sample_time = 0.0
+        self.screens: dict[str, Area] = {}
 
     def reset(self) -> None:
         self.app.jobs.cancel("geometry")
         self.edges = []
+        self.previous_edges = []
+        self.screens.clear()
+        self.failures = 0
         self.areas = desktop_areas()
         self.size = max(p.size_px for p in self.app.pets.values())
         self.next_scan = 0.0
@@ -90,16 +97,48 @@ class Habitat:
         self.next_scan = now + (0.05 if active else 0.2)
 
         def ready(edges: list[Ledge] | None, error: Exception | None):
-            self.edges = edges or []
             if error:
-                self.next_scan = time.monotonic() + 3
+                self.failures += 1
+                self.next_scan = time.monotonic() + (0.1 if self.failures < 3 else 3.0)
+                if self.failures < 3:
+                    return
+            else:
+                self.failures = 0
+            if (edges or []) != self.edges:
+                self.sample_time = time.monotonic()
+                self.previous_edges, self.edges = self.edges, edges or []
 
-        d.jobs.start("geometry", asyncio.to_thread(scan, self.areas, self.size), ready)
+        options = ()
+        if QGuiApplication.platformName() == "windows":
+            options = (int(d.panel.winId()) if d.panel.isVisible() else 0, d.cfg.cross_screens)
+        d.jobs.start("geometry", asyncio.to_thread(scan, self.areas, self.size, *options), ready)
+
+    def smooth(self, frame: Frame, a: Anchor | None, now: float) -> Frame:
+        if not a or now - self.sample_time >= 0.05:
+            return frame
+        e = resolve(a, self.edges)
+        old = resolve(a, self.previous_edges)
+        if not old or not e or old.area != e.area or e.span != old.span:
+            return frame
+        start, finish = old.point(a), e.point(a)
+        if math.dist(start, finish) > self.size * 0.8:
+            return frame
+        weight = max(0.0, 1 - (now - self.sample_time) / 0.05)
+        x, y = frame.center
+        return replace(
+            frame, center=(x + (start[0] - finish[0]) * weight, y + (start[1] - finish[1]) * weight)
+        )
+
+    def moved_off(self, k: str, at: Anchor | None) -> bool:
+        if not at or self.app.cfg.cross_screens or k not in self.screens:
+            return False
+        e = resolve(at, self.edges)
+        return bool(e and e.area != self.screens[k])
 
     def position(self, k: str) -> Point:
         p = self.app.pets[k]
         x, y = center(p)
-        return x, y - p.foot_drop()
+        return x - p.contact_offset.x(), y - p.foot_drop() - p.contact_offset.y()
 
     def trail(self, k: str) -> Trail:
         pt = self.position(k)
@@ -109,7 +148,9 @@ class Habitat:
             area, pt = e.area, e.point(at)
         else:
             at = None
-        return Trail(area.limit(pt, self.size / 2), self.size, area, self.edges, at)
+        return Trail(
+            pt if at else area.limit(pt, self.size / 2), self.app.pets[k].size_px, area, self.edges, at
+        )
 
     def outing(self, kind: str, lead: str) -> Outing | None:
         cfg = self.app.cfg
@@ -148,6 +189,7 @@ class Habitat:
         for name in (k,) if k else NAMES:
             if detach:
                 self.rides.pop(name, None)
+                self.screens.pop(name, None)
             if self.singles.pop(name, None):
                 self.defer(name, time.monotonic())
 
@@ -190,7 +232,7 @@ class Habitat:
                 if lost
                 and self.app.cfg.window_jumps
                 and dest.handle != lost
-                and math.dist(pt, t.point) <= 3 * self.size
+                and math.dist(pt, t.point) <= 2 * t.size
                 else "fall",
             )
         else:
@@ -209,11 +251,18 @@ class Habitat:
     def record(self, k: str, at: Anchor | None) -> None:
         if at:
             self.rides[k] = at
+            if e := resolve(at, self.edges):
+                self.screens[k] = e.area
         else:
             self.rides.pop(k, None)
+            self.screens.pop(k, None)
 
     def joint(self, scene: Outing, now: float, elapsed: float) -> bool:
+        scene.reroute(elapsed, {k: self.position(k) for k in NAMES}, self.edges)
         frames = {k: t.sample(elapsed, self.edges) for k, t in scene.tracks.items()}
+        for k, sample in frames.items():
+            if sample and self.moved_off(k, sample[1]):
+                frames[k] = None
         first, second = frames.values()
         if first and second and first[1] and second[1]:
             edge = resolve(first[1], self.edges)
@@ -229,7 +278,7 @@ class Habitat:
             if sample:
                 frame, at = sample
                 self.record(k, at)
-                self.app.pets[k].follow(scene.gesture(k, elapsed, frame), now)
+                self.app.pets[k].follow(self.smooth(scene.gesture(k, elapsed, frame), at, now), now)
         if all(frames.values()):
             return True
         self.app.performance.stop()
@@ -251,14 +300,15 @@ class Habitat:
             return False
         if s := self.singles.get(k):
             s.time += dt
+            s.path.retarget(s.time, self.position(k), self.edges)
             sample = s.path.sample(s.time, self.edges)
-            if sample is None:
+            if sample is None or self.moved_off(k, sample[1]):
                 old = self.rides.get(k) or s.path.anchor
                 self.drop(k, lost=old.handle if old else 0)
                 return True
             frame, at = sample
             self.record(k, at)
-            p.follow(frame, now)
+            p.follow(self.smooth(frame, at, now), now)
             if s.time >= s.path.time:
                 self.singles.pop(k)
                 self.defer(k, now)
@@ -273,7 +323,7 @@ class Habitat:
         if not a:
             return False
         e = resolve(a, self.edges)
-        if not e:
+        if not e or self.moved_off(k, a):
             self.drop(k, lost=a.handle)
             return True
         partner = other(k)
@@ -285,7 +335,7 @@ class Habitat:
                 return True
             a, self.rides[partner] = pair
         pt = e.point(a)
-        self.rides[k] = e.nearest(pt)
+        self.record(k, e.nearest(pt))
         if e.side == "top":
             mode = "dangle"
             direction = p.direction
@@ -299,6 +349,6 @@ class Habitat:
         time_in_pose = now - p.start if p.mode == mode else 0.0
         frame = Frame(pt, mode, direction, time_in_pose, p.pose_index if p.mode == mode else None)
         until = p.until
-        p.follow(frame, now)
+        p.follow(self.smooth(frame, a, now), now)
         p.until = until
         return True

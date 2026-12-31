@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import random
+import time
 import wave
+from collections.abc import Callable
 
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QRegion
@@ -36,23 +38,35 @@ class Player(QObject):
     def __init__(self):
         super().__init__()
         self.player = None
+        self.caption: Callable[[], None] | None = None
+        self.queue_ms = self.render_ms = self.start_ms = 0
         self.output_name = ""
         self.error = ""
         self.timeout = QTimer(self, singleShot=True)
         self.timeout.timeout.connect(self.expired)
+
+    def reveal(self):
+        caption, self.caption = self.caption, None
+        if caption:
+            caption()
 
     def expired(self):
         if self.player and not self.error:
             self.problem.emit("Воспроизведение не завершилось. Проверьте устройство вывода.")
         self.finish()
 
-    def play(self, audio: Audio, cfg: Settings, who: str):
+    def play(self, audio: Audio, cfg: Settings, who: str, caption: Callable[[], None] | None = None):
         self.stop()
+        self.caption = caption
         self.output_name = ""
         self.error = ""
         self.audio = audio
+        self.queue_ms, self.render_ms = audio.queue_ms, audio.render_ms
+        self.start_ms = 0
+        self.started = time.monotonic()
         if not audio.wav and not audio.file:
             self.timeout.start(audio.ms)
+            self.reveal()
             return
         self.player = p = QMediaPlayer(self)
         self.output = QAudioOutput(p)
@@ -81,6 +95,8 @@ class Player(QObject):
         p.play()
 
     def status(self, p, status):
+        if p is self.player and status == QMediaPlayer.MediaStatus.BufferedMedia:
+            self.reveal()
         if p is self.player and status == QMediaPlayer.MediaStatus.EndOfMedia:
             self.finish()
         if status == QMediaPlayer.MediaStatus.InvalidMedia:
@@ -93,12 +109,17 @@ class Player(QObject):
             )
             self.timeout.start(min(9500, max(1600, self.audio.ms)))
             self.problem.emit(self.error)
+            self.reveal()
 
     def position(self, p, pos):
+        if p is self.player and pos > 0 and not self.start_ms:
+            self.start_ms = max(1, round((time.monotonic() - self.started) * 1000))
+            self.reveal()
         if p is self.player and self.audio.levels:
             self.level.emit(self.audio.levels[min(len(self.audio.levels) - 1, int(pos * 30 / 1000))])
 
     def stop(self):
+        self.caption = None
         self.timeout.stop()
         if self.player:
             p, self.player = self.player, None
@@ -107,6 +128,7 @@ class Player(QObject):
         self.level.emit(0)
 
     def finish(self):
+        self.reveal()
         self.stop()
         self.done.emit()
 
@@ -252,7 +274,7 @@ class Vision(QObject):
     stopped = Signal()
     frame = Signal(bytes)
 
-    def __init__(self):
+    def __init__(self, schedule: Callable[[], None] | None = None):
         super().__init__()
         self.active = False
         self.allowed = lambda force: True
@@ -267,7 +289,7 @@ class Vision(QObject):
         self.screen = None
         self.portal = None
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.automatic)
+        self.timer.timeout.connect(schedule or self.automatic)
         QGuiApplication.instance().screenRemoved.connect(self.removed)
 
     def removed(self, s):

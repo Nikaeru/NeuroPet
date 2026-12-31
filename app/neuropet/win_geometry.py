@@ -32,7 +32,7 @@ def _api():
     return user, dwm, callback
 
 
-def windows() -> list[Window]:
+def windows(panel: int = 0) -> list[Window]:
     if sys.platform != "win32":
         return []
     user, dwm, callback = _api()
@@ -53,7 +53,7 @@ def windows() -> list[Window]:
     def visit(hwnd, _):
         if not user.IsWindowVisible(hwnd) or user.IsIconic(hwnd):
             return True
-        if not user.GetWindowThreadProcessId(hwnd, c.byref(pid)) or pid.value == own:
+        if not user.GetWindowThreadProcessId(hwnd, c.byref(pid)) or (pid.value == own and hwnd != panel):
             return True
         if dwm.DwmGetWindowAttribute(hwnd, 14, c.byref(cloaked), c.sizeof(cloaked)) == 0 and cloaked.value:
             return True
@@ -61,9 +61,11 @@ def windows() -> list[Window]:
             return True
         style = user.GetWindowLongW(hwnd, -16)
         ex = user.GetWindowLongW(hwnd, -20)
-        if style & 0x40000000 or ex & 0x20:  # child or transparent overlay
+        if style & 0x40000000:  # child
             return True
-        usable = not (ex & (0x80 | 0x08000000) or name.value in {"#32768", "tooltips_class32"})
+        usable = hwnd != panel and not (
+            ex & (0x20 | 0x80 | 0x08000000) or name.value in {"#32768", "tooltips_class32"}
+        )
         if dwm.DwmGetWindowAttribute(hwnd, 9, c.byref(rect), c.sizeof(rect)) != 0:
             if not user.GetWindowRect(hwnd, c.byref(rect)):
                 return True

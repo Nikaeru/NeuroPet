@@ -6,7 +6,8 @@ import asyncio
 import base64
 import json
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 
 import httpx
 
@@ -51,6 +52,31 @@ def conversation(who: str, system: str, history: list[dict], query: str) -> list
     return messages
 
 
+class LocalClients:
+    """One loop-owned pool per loopback endpoint. No cloud requests or credentials."""
+
+    def __init__(self):
+        self.clients: dict[str, httpx.AsyncClient] = {}
+        self.lock = asyncio.Lock()
+
+    async def get(self, base: str) -> httpx.AsyncClient:
+        async with self.lock:
+            if base not in self.clients:
+                self.clients[base] = await asyncio.to_thread(
+                    httpx.AsyncClient,
+                    timeout=httpx.Timeout(30, connect=4),
+                    follow_redirects=False,
+                    trust_env=False,
+                )
+            return self.clients[base]
+
+    async def close(self) -> None:
+        async with self.lock:
+            clients, self.clients = self.clients, {}
+            for client in clients.values():
+                await client.aclose()
+
+
 class Provider:
     def __init__(
         self,
@@ -67,6 +93,7 @@ class Provider:
         self.cloud = cloud
         self.vision_timeout = vision_timeout
         self.use_json_options = not cloud
+        self.pool: LocalClients | None = None
 
     def client(self):
         return httpx.AsyncClient(
@@ -76,9 +103,17 @@ class Provider:
             trust_env=False,
         )
 
+    @asynccontextmanager
+    async def connection(self) -> AsyncIterator[httpx.AsyncClient]:
+        if self.pool is not None and not self.cloud and not self.headers:
+            yield await self.pool.get(self.base)
+        else:
+            async with self.client() as client:
+                yield client
+
     async def models(self) -> list[str]:
-        async with self.client() as client:
-            response = await client.get(self.base + "/models")
+        async with self.connection() as client:
+            response = await client.get(self.base + "/models", timeout=4)
             response.raise_for_status()
             return [x["id"] for x in response.json()["data"] if isinstance(x.get("id"), str)]
 
@@ -94,11 +129,12 @@ class Provider:
             )
         # A local vision server can be silent for the entire image evaluation.
         # The outer deadline also covers any retry without optional parameters.
-        async with asyncio.timeout(self.vision_timeout if vision else 46), self.client() as client:
-            if vision:
-                client.timeout = httpx.Timeout(self.vision_timeout, connect=4)
+        async with asyncio.timeout(self.vision_timeout if vision else 46), self.connection() as client:
+            timeout = httpx.Timeout(self.vision_timeout if vision else 30, connect=4)
             while True:
-                async with client.stream("POST", self.base + "/chat/completions", json=payload) as resp:
+                async with client.stream(
+                    "POST", self.base + "/chat/completions", json=payload, timeout=timeout
+                ) as resp:
                     if resp.status_code in (400, 422) and "chat_template_kwargs" in payload:
                         # Some OpenAI-compatible servers reject vendor-specific parameters.
                         self.use_json_options = False
@@ -279,7 +315,7 @@ class Provider:
     async def transcribe(self, wav: bytes) -> str:
         if self.cloud:
             raise ValueError("Только локальная запись")
-        async with self.client() as client:
+        async with self.connection() as client:
             r = await client.post(
                 self.base + "/audio/transcriptions",
                 data={"model": self.model},
