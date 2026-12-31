@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import copy
+import math
 import random
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from .activities import SCRIPTS, TITLES, reward
+from . import outings
+from .activities import SCRIPTS, TITLES, pick_activity, reward
 from .ai import Provider
 from .desktop import desktop_areas
 from .dialogue import Line, other
 from .media import wayland
 from .motion import Motion, choreograph
-from .play import Play
+from .play import Play, Scoreboard
+from .routes import Outing
 from .speech import Audio
 from .state import NAMES
 
@@ -27,6 +30,10 @@ class Performance:
         self.app = app
         self.live = Play(app)
         self.motion: Motion | None = None
+        self.outing: Outing | None = None
+        self.invitation: outings.Invitation | None = None
+        self.board: Scoreboard | None = None
+        self.last_host = ""
         self.last_kind = ""
         self.last_leads: dict[str, str] = {}
         self.slot = 0
@@ -38,13 +45,33 @@ class Performance:
 
     @property
     def active(self) -> bool:
-        return self.motion is not None or bool(self.live.mode)
+        return bool(self.motion or self.live.mode or self.outing or self.invitation)
 
     def held(self) -> None:
         if not self.live.reacting:
             self.stop()
 
-    def start(self, kind: str) -> bool:
+    def automatic(self) -> bool:
+        d = self.app
+        who = d.plan.lead(d.minds)
+        if who == self.last_host:
+            who = other(who)
+        self.last_host = who
+        kind = outings.propose(who, d.minds, self.last_kind, d.habitat.choices(), d.cfg.climbing)
+        if kind in outings.TITLES and not d.habitat.outing(kind, who):
+            kind = pick_activity(d.minds, self.last_kind, d.cfg.climbing)
+        if not d.cfg.invitations:
+            return self.start(kind, who)
+        self.invitation = offer = outings.invite(who, kind, d.minds[other(who)])
+        titles = {**TITLES, **outings.TITLES}
+        title = f"{NAMES[who]} приглашает · {titles[kind]}"
+        if offer.choice != kind:
+            title += f" → {titles[offer.choice]}" if offer.choice else " · отказ"
+        self.set_lines("invite", title, offer.lines(d.recordings.by_id))
+        d.panel.status.setText(title)
+        return True
+
+    def start(self, kind: str, host: str = "") -> bool:
         d = self.app
         cfg = d.cfg
         if self.paused or not cfg.activities or cfg.mode not in ("normal", "work"):
@@ -62,8 +89,34 @@ class Performance:
         ):
             d.panel.status.setText("Для сцены нужны обе фигурки на рабочем столе Windows или X11.")
             return False
+        if kind in outings.TITLES:
+            lead = host or (
+                other(self.last_leads[kind]) if kind in self.last_leads else random.choice(list(NAMES))
+            )
+            self.outing = scene = d.habitat.outing(kind, lead)
+            if not scene:
+                detail = {
+                    "parkour": "Нужны два окна с местом для обеих сестёр на одном мониторе и разрешение на прыжки.",
+                    "assist": "Нужны свободный верхний угол окна, место сбоку и разрешение на лазание.",
+                    "rps": "Перенесите сестёр на один монитор или уменьшите размер.",
+                    "nap": "Перенесите сестёр на один монитор или уменьшите размер.",
+                }.get(kind, "Нужно окно со свободным верхним краем для обеих сестёр.")
+                if not cfg.windows and kind not in ("rps", "nap"):
+                    detail = "Включите площадки на окнах в разделе «Персонажи»."
+                d.panel.status.setText(detail)
+                return False
+            d.habitat.cancel()
+            if kind in ("parkour", "rps"):
+                self.board = Scoreboard()
+            self.set_lines(
+                kind, outings.TITLES[kind], outings.dialogue(kind, lead, scene.winner, d.recordings.by_id)
+            )
+            d.panel.status.setText(f"{self.title} · начинает {NAMES[lead]}")
+            return True
         scripts = SCRIPTS[kind]
-        if kind == "support" and d.minds["neuro"].wants_care != d.minds["evil"].wants_care:
+        if host:
+            lead = host
+        elif kind == "support" and d.minds["neuro"].wants_care != d.minds["evil"].wants_care:
             lead = "evil" if d.minds["neuro"].wants_care else "neuro"
         elif kind in self.last_leads:
             lead = other(self.last_leads[kind])
@@ -93,6 +146,7 @@ class Performance:
                 "Сёстры не могут встретиться. Перенесите их на один монитор или уменьшите размер."
             )
             return False
+        d.habitat.cancel(detach=True)
         self.joined = bool(hugs and all(p.sheet.get("idle") for p in d.pets.values()))
         self.set_lines(kind, TITLES[kind], script.lines(d.recordings.by_id))
         d.panel.status.setText(f"{TITLES[kind]} · начинает {NAMES[lead]}")
@@ -125,13 +179,13 @@ class Performance:
         script, pack = list(self.lines), d.pack
         title = self.title
         key = self.kind, script[0].who
-        can_vary = bool(cfg.local_model and not cfg.cloud and len(script) == 4)
+        can_vary = bool(cfg.local_model and not cfg.cloud and len(script) in (4, 6))
         prepared = self.endings.pop(key, None) if can_vary else None
 
         # Never wait for generation before moving. Prepare clips sequentially
         # on the existing IO loop so they cannot compete for the same TTS worker.
         async def variation() -> tuple[list[Line], list[Audio]] | None:
-            lines = await Provider(cfg.local_url, cfg.local_model).activity_ending(title, script)
+            lines = await Provider(cfg.local_url, cfg.local_model).activity_ending(title, script[:4])
             if not lines:
                 return None
             sounds = []
@@ -149,18 +203,20 @@ class Performance:
                 self.endings[key] = result
                 return
             # The two alternative lines are an indivisible exchange.
-            self.lines[2:] = result[0]
+            self.lines[2:4] = result[0]
             self.sounds.update({2: result[1][0], 3: result[1][1]})
 
         def queue(i: int) -> None:
             if not self.active:
                 return
-            if prepared and i >= 2:
+            if prepared and i == 2:
                 variant_ready(prepared, None)
+                queue(4)
                 return
             if i == len(script):
                 if (
                     can_vary
+                    and not prepared
                     and self.index <= 2
                     and not {"memory", "vision_test", "vision"}.intersection(d.jobs.jobs)
                 ):
@@ -176,7 +232,10 @@ class Performance:
 
         if cfg.voice == "off":
             self.sounds = {i: Audio() for i in range(len(script))}
-            queue(len(script))
+            if prepared:
+                variant_ready(prepared, None)
+            else:
+                queue(len(script))
         else:
             queue(0)
 
@@ -197,10 +256,28 @@ class Performance:
         d = self.app
         motion = self.motion
         drafting = bool(d.panel.entry.text().strip())
-        if motion and not d.speaker and drafting:
+        scene = self.outing
+        if (motion or scene or self.invitation) and not d.speaker and drafting:
+            if scene:
+                d.habitat.joint(scene, now, self.elapsed)
             return
         self.elapsed += dt
-        if motion:
+        if self.invitation:
+            for k, pet in d.pets.items():
+                if not d.habitat.advance(k, now, dt):
+                    pet.face(d.pets[other(k)])
+                    pet.tick(now, dt, d.minds[k], paused=True)
+            done = True
+        elif scene:
+            if not d.habitat.joint(scene, now, self.elapsed):
+                return
+            if self.board:
+                remaining = max(0, math.ceil(scene.finish - self.elapsed))
+                self.board.display(
+                    *scene.scores(self.elapsed), remaining, scene.tracks[scene.lead].area, scene.winner
+                )
+            done = self.elapsed >= scene.duration
+        elif motion:
             self._follow(motion, now)
             done = self.elapsed >= motion.duration
         else:
@@ -214,7 +291,8 @@ class Performance:
         if drafting and self.live.reacting:
             self.stop()
             return
-        due = motion.cues[self.index] if motion else 0
+        route = motion or scene
+        due = route.cues[self.index] if route else 0
         grace = 8 if self.kind == "result" else 0.75
         if self.elapsed < due or (self.index not in self.sounds and self.elapsed < due + grace):
             return
@@ -224,7 +302,7 @@ class Performance:
         d.speaker = line.who
         d.panel.turn_info.setText(f"{self.title} · {self.index} из {len(self.lines)}")
         d.panel.message(line.who, line.ru, line.en if d.cfg.language_en else "")
-        if motion:
+        if route:
             d.history.append({"role": "assistant", "content": f"{NAMES[line.who]}: {line.ru}"})
             del d.history[:-12]
         d.pets[line.who].say(line.ru + ("\n" + line.en if d.cfg.language_en else ""))
@@ -241,21 +319,33 @@ class Performance:
         if not self.active:
             return
         social = self.live.reacting
-        if self.live.mode:
+        offer = self.invitation
+        if self.board:
+            self.board.hide()
+            self.board.deleteLater()
+            self.board = None
+        if offer:
+            if completed and not offer.choice:
+                d.panel.status.setText("Сейчас у каждой свои планы.")
+        elif self.live.mode:
             self.live.close(completed)
             d.panel.status.setText(f"{self.title} · " + ("завершено" if completed else "остановлено"))
         elif completed:
             self.last_kind = self.kind
-            self.last_leads[self.kind] = self.motion.lead
+            self.last_leads[self.kind] = (self.motion or self.outing).lead
             reward(self.kind, d.minds)
             d.show_minds()
-            d.panel.status.setText(f"{TITLES[self.kind]} · завершено")
+            result = ""
+            if self.outing and self.kind in ("rps", "parkour"):
+                a, b = self.outing.scores(self.outing.finish)
+                result = f" · Neuro {a} — Evil {b}"
+            d.panel.status.setText(f"{self.title} · завершено{result}")
         else:
-            d.panel.status.setText(f"{TITLES[self.kind]} · остановлено")
+            d.panel.status.setText(f"{self.title} · остановлено")
             if self.kind == "hug" and any(p.mode == "hug" for p in d.pets.values()):
                 for k, track in self.motion.tracks.items():
                     d.pets[k].follow(track.at(self.motion.duration), time.monotonic())
-        self.motion = None
+        self.motion = self.outing = self.invitation = None
         self.lines.clear()
         self.sounds.clear()
         d.jobs.cancel("scene_audio")
@@ -264,8 +354,14 @@ class Performance:
         d.panel.turn_info.clear()
         for pet in d.pets.values():
             pet.silent()
-            if not social:
-                pet.release_scene()
+            if not social and not offer:
+                if not completed or pet.who not in d.habitat.rides:
+                    pet.release_scene()
+                d.habitat.defer(pet.who, time.monotonic())
+        if completed and offer and offer.choice and not d.closed:
+            host = offer.who if offer.choice == offer.proposal else other(offer.who)
+            if self.start(offer.choice, host):
+                return
         d.plan.reset(time.monotonic(), d.cfg, d.minds)
         if d.to_remember and not d.closed:
             d.remember.start(5000)

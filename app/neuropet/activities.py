@@ -257,7 +257,19 @@ def pick_activity(minds: dict[str, Mind], previous: str, climbing: bool) -> str:
 
 def reward(kind: str, minds: dict[str, Mind]) -> None:
     for m in minds.values():
-        m.energy = bound(m.energy - {"chase": 6, "climb": 5, "walk": 2, "dance": 3}.get(kind, 0))
+        m.energy = bound(
+            m.energy
+            - {
+                "chase": 6,
+                "climb": 5,
+                "walk": 2,
+                "dance": 3,
+                "parkour": 6,
+                "nap": -15,
+                "assist": 2,
+                "tour": 2,
+            }.get(kind, 0)
+        )
         m.mood = bound(m.mood + (7 if kind in ("support", "hug") else 3))
         m.boredom = 0
         m.sister = bound(m.sister + (1.2 if kind in ("support", "hug") else 0.5))

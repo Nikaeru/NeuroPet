@@ -54,6 +54,8 @@ def robot(
         if mode in ("walk", "run", "dash", "dance", "wall", "wall_down", "ceiling")
         else 0
     )
+    if mode == "dangle":
+        step = math.sin(phase * 2)
     if mode.startswith("ceiling"):
         p.translate(128, 128)
         p.rotate(180)
@@ -68,7 +70,7 @@ def robot(
         p.rotate(10 * swing)
     elif mode == "jump":
         p.rotate(12 * math.sin(phase * 2))
-    elif mode == "sleep":
+    elif mode in ("sleep", "asleep", "drowsy", "sprawl"):
         p.rotate(-10)
     p.translate(-64, -83)
 
@@ -129,7 +131,7 @@ def robot(
     shell.setColorAt(1, QColor("#AEDFD9" if left else "#D5B6E9"))
     box(16, 25, 96, 60, 24 if left else 16, shell)
     box(23, 32, 82, 45, 19 if left else 12, INK)
-    blink = mode == "sleep" or phase % (math.pi * 4) > 12.13
+    blink = mode in ("sleep", "asleep", "drowsy") or phase % (math.pi * 4) > 12.13
     for i, x in enumerate((45, 83)):
         frame(bright, 4)
         y = 46 if mode in ("look", "reach", "beg") else 51 if emotion != "surprised" else 47
@@ -144,12 +146,28 @@ def robot(
         frame("#FF9A99", 2.4)
         p.drawLine(x - 6, 64, x + 2, 64)
     frame("#FFFFFF", 2)
-    if level > 0.06:
+    if mode == "yawn":
+        circle(64, 62, 5 + 2 * swing, "#FF8F92")
+    elif level > 0.06:
         box(59, 56, 10, 3 + level * 9, 4, "#FF8F92")
     elif emotion == "annoyed":
         p.drawLine(60, 62, 68, 62)
     else:
         p.drawArc(QRectF(58, 54, 12, 10), 190 * 16, 160 * 16)
+    if mode == "rps" and index is not None:
+        p.translate(0, 7 * math.sin(phase * 6) if index < 67 else 0)
+        frame(INK, 3)
+        circle(27, 86, 19, bright)
+        frame(INK, 4)
+        if index >= 103:
+            box(19, 75, 16, 22, 2, "#FFFFFF")
+        elif index >= 85:
+            p.drawLine(20, 77, 34, 95)
+            p.drawLine(34, 77, 20, 95)
+        elif index >= 67:
+            circle(27, 86, 8, INK)
+        else:
+            p.drawArc(QRectF(20, 79, 14, 14), 0, 270 * 16)
     if mode.startswith("bite"):
         r = 16 - int(mode[-1]) * 3
         frame("#905527", 2)
@@ -197,6 +215,13 @@ def desktop_areas() -> list[Area]:
 
 
 FALLBACKS = {
+    "dangle": ("sit",),
+    "drowsy": ("sit",),
+    "asleep": ("sleep",),
+    "yawn": ("look", "sit"),
+    "sprawl": ("sit",),
+    "creep": ("walk",),
+    "rps": ("wave",),
     "look": ("sit",),
     "pat_high": ("blush", "wink"),
     "reach": ("wave", "look"),
@@ -366,6 +391,8 @@ class Pet(QWidget):
         if (w, h) != (self.width(), self.height()):
             self.resize(w, h)
         x, y = frame.center
+        if frame.pose == "dangle":
+            y += self.foot_drop()
         self.move(round(x - w / 2), round(y + self.size_px / 2 - h))
         if joined:
             self.recover()
@@ -374,10 +401,15 @@ class Pet(QWidget):
         if self.speaking:
             self.position_bubble()
 
+    def foot_drop(self) -> int:
+        return round(self.size_px * 19 / 128) if self.mode == "dangle" else 0
+
     def release_scene(self):
         if self.covered:
             self.covered = False
             self.show()
+        if self.foot_drop():
+            self.move(self.x(), self.y() - self.foot_drop())
         if self.width() != self.size_px:
             center = self.geometry().center().x()
             bottom = self.geometry().bottom()

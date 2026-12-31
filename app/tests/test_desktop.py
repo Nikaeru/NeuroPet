@@ -802,7 +802,7 @@ def test_joint_scene_plays_alternating_lines_and_resets_after_both_finish(deskto
         assert not d.speaker and pair.active
     pair.advance(time.monotonic(), 0.01)
     assert not d.busy and pair.last_kind == kind and len(d.history) == 4
-    assert 39 <= d.plan.due - time.monotonic() <= 90
+    assert 19 <= d.plan.due - time.monotonic() <= 40
     assert all(p.isVisible() and not p.speaking and p.mode == "idle" for p in d.pets.values())
     assert all(m.sister > 65 for m in d.minds.values())
     d.submit(command, "both")
@@ -1330,3 +1330,237 @@ def test_commands_in_both_menus_dispatch_the_right_game(desktop):
         assert d.performance.live.game.target == "evil"
         games.actions()[-1].trigger()
         assert not d.busy
+
+
+def windows_setup(d):
+    from neuropet.ledges import Window, ledges
+
+    d.animation.stop()
+    d.second.stop()
+    d.cfg.voice = "off"
+    h = d.habitat
+    h.edges = ledges([Window(10, 45, 210, 355, 440), Window(12, 420, 275, 760, 615)], h.areas, h.size)
+    return h
+
+
+@pytest.mark.parametrize(
+    ("command", "kind"),
+    [
+        ("Сядьте на окно", "perch"),
+        ("Исследуйте окна", "tour"),
+        ("Устройте паркур", "parkour"),
+        ("Помоги сестре", "assist"),
+        ("Поиграйте в камень ножницы бумага", "rps"),
+        ("Отдохните", "nap"),
+    ],
+)
+def test_new_scenes_are_manual_in_work_mode_and_leave_live_supports(desktop, command, kind):
+    d = desktop
+    h = windows_setup(d)
+    d.cfg.mode = "work"
+    d.submit("Нейро, " + command + "!", "both")
+    pair = d.performance
+    assert pair.outing and pair.kind == kind and pair.outing.lead == "neuro"
+    scene = pair.outing
+    if kind == "nap":
+        d.minds["neuro"].energy = 45
+    for i, line in enumerate(pair.lines):
+        pair.advance(time.monotonic(), scene.cues[i] - pair.elapsed + 0.01)
+        assert d.speaker == line.who and line.ru in d.pets[line.who].bubble.text()
+        if kind in ("rps", "parkour"):
+            assert pair.board.isVisible()
+        d.speech.finish()
+    pair.advance(time.monotonic(), scene.duration)
+    assert not pair.active and not pair.board and not d.speaker
+    assert len(h.rides) == 2 and pair.last_kind == kind
+    if kind == "nap":
+        assert d.minds["neuro"].energy > 45
+    for k in d.pets:
+        assert h.advance(k, time.monotonic() + 3, 0.03)
+        assert d.pets[k].mode == "dangle"
+
+
+def test_window_follows_moves_loses_support_and_soft_lands(desktop):
+    from neuropet.ledges import Window, ledges
+
+    d = desktop
+    h = windows_setup(d)
+    h.edges = [e for e in h.edges if e.handle == 10]
+    d.submit("Сядьте на окно", "both")
+    pair = d.performance
+    now = time.monotonic()
+    pair.advance(now, 4)
+    assert len(h.rides) == 2
+    before = {k: p.pos() for k, p in d.pets.items()}
+    h.edges = ledges([Window(10, 75, 225, 385, 455)], h.areas, h.size)
+    pair.advance(now + 0.1, 0.1)
+    assert all(p.pos() - before[k] == QPoint(30, 15) for k, p in d.pets.items())
+    h.edges = []
+    pair.advance(now + 0.2, 0.1)
+    assert not pair.active and not h.rides and len(h.singles) == 2 and not d.speaker
+    for k, p in d.pets.items():
+        h.advance(k, now + 1, 0.1)
+        assert p.mode == "fall"
+        h.advance(k, now + 2, 2)
+        assert p.geometry().bottom() == p.area().bottom()
+    assert not h.singles
+
+
+def test_drag_lands_on_roof_and_manual_controls_override_geometry(desktop):
+    d = desktop
+    h = windows_setup(d)
+    d.cfg.mode = "work"
+    p = d.pets["neuro"]
+    p.move(100, 5)
+    d.react("neuro", "drag")
+    h.advance("neuro", time.monotonic(), 3)
+    assert h.rides["neuro"].handle == 10 and p.y() + p.height() == 210
+    p.drag = True
+    assert not h.advance("neuro", time.monotonic(), 0.01) and "neuro" not in h.rides
+    p.drag = False
+    d.submit("Сядьте на окно", "both")
+    d.performance.advance(time.monotonic(), 3)
+    d.submit("Спускайтесь", "both")
+    assert not h.rides and set(h.singles) == set(d.pets)
+    d.submit("Не лазайте по окнам", "both")
+    assert not d.cfg.windows and not h.edges and not d.panel.controls["windows"].isChecked()
+    assert not Settings.load(d.root).windows
+    d.submit("Устройте паркур", "both")
+    assert not d.busy and "Включите площадки" in d.panel.status.text()
+    d.submit("Лазайте по окнам", "both")
+    assert d.cfg.windows and not d.vision.active
+    d.submit("Отдохните", "both")
+    d.performance.advance(time.monotonic(), 9)
+    assert all(p.mode == "asleep" for p in d.pets.values())
+    d.submit("Пауза", "both")
+    assert d.performance.paused and not h.rides and not h.singles and not d.busy
+
+
+def test_two_solo_clocks_wait_for_each_other_and_respect_modes(desktop, monkeypatch):
+    d = desktop
+    h = windows_setup(d)
+    monkeypatch.setattr(platforms, "idle_seconds", lambda: 5)
+    monkeypatch.setattr(platforms, "locked", lambda: False)
+    now = time.monotonic()
+    assert all(9 < due - now <= 25 for due in h.due.values())
+    h.due["neuro"] = 0
+    d.tick()
+    assert set(h.singles) == {"neuro"} and not d.busy and not d.speaker
+    h.due["evil"] = 0
+    d.tick()
+    assert len(h.singles) == 2 and not d.busy
+    d.plan.due = 0
+    d.tick()
+    assert not d.busy
+    for k in d.pets:
+        h.advance(k, now, 120)
+        assert 10 <= h.due[k] - now <= 25
+    d.tick()
+    assert d.performance.invitation
+    d.submit("Поймайте курсор", "both")
+    assert not h.rides and not h.singles and d.performance.live.game
+    d.interrupt()
+    for mode in ("work", "silent", "game"):
+        d.cfg.mode = mode
+        h.due = dict.fromkeys(d.pets, 0)
+        d.tick()
+        assert not h.singles and not d.busy
+
+
+@pytest.mark.parametrize("decision", ["", "nap", "rps", "tour"])
+def test_invitation_ends_in_refusal_counteroffer_or_acceptance(desktop, monkeypatch, decision):
+    from neuropet import outings
+
+    d = desktop
+    windows_setup(d)
+    pair = d.performance
+    monkeypatch.setattr(outings, "propose", lambda *_: "tour")
+    monkeypatch.setattr(outings, "invite", lambda who, kind, mind: outings.Invitation(who, kind, decision))
+    assert pair.automatic()
+    host = pair.invitation.who
+    for line in pair.lines.copy():
+        pair.advance(time.monotonic(), 0.1)
+        assert d.speaker == line.who
+        d.speech.finish()
+    pair.advance(time.monotonic(), 0.1)
+    assert not pair.invitation
+    if decision:
+        assert pair.kind == decision and pair.outing and (pair.outing.lead == host) == (decision == "tour")
+    else:
+        assert not d.busy and pair.last_kind == ""
+    d.interrupt()
+    d.cfg.invitations = False
+    assert pair.automatic() and not pair.invitation and pair.kind == "tour"
+
+
+def test_background_scan_is_serial_pauses_and_drops_stale_data(desktop, monkeypatch):
+    from neuropet import habitat
+
+    d = desktop
+    h = windows_setup(d)
+    h.native = True
+    called = []
+
+    def scan(areas, size):
+        called.append((areas, size, threading.get_ident()))
+        return []
+
+    monkeypatch.setattr(habitat, "scan", scan)
+    h.poll(3)
+    h.poll(4)
+    wait(lambda: "geometry" not in d.jobs.jobs)
+    assert len(called) == 1 and called[0][2] != threading.get_ident() and not h.edges
+    d.submit("Пауза", "both")
+    h.poll(20)
+    assert "geometry" not in d.jobs.jobs
+    d.submit("Продолжайте", "both")
+    h.poll(30)
+    assert "geometry" in d.jobs.jobs
+    d.recover()
+    assert "geometry" not in d.jobs.jobs and not h.rides and not h.edges
+    d.cfg.windows = False
+    h.poll(31)
+    assert "geometry" not in d.jobs.jobs
+
+
+def test_variation_cannot_replace_fixed_rps_result_and_display_removal_stops(desktop, monkeypatch):
+    d = desktop
+    h = windows_setup(d)
+    pair = d.performance
+    d.cfg.local_model = "test"
+
+    async def ending(self, title, script):
+        assert len(script) == 4
+        return [Line(line.who, "Ready", "Готова") for line in script[2:]]
+
+    monkeypatch.setattr(Provider, "activity_ending", ending)
+    d.submit("Камень, ножницы, бумага", "both")
+    final = pair.lines[4:]
+    wait(lambda: pair.lines[2].ru == "Готова")
+    assert pair.lines[4:] == final and len(final) == 2
+    pair.advance(time.monotonic(), pair.outing.start + 2.25)
+    assert pair.board and all(p.mode == "rps" and p.pose_index >= 67 for p in d.pets.values())
+    d.recover()
+    assert not d.busy and not pair.board and not h.rides and not h.edges
+
+
+def test_shrinking_a_perch_separates_pair_then_releases_one(desktop):
+    from neuropet.ledges import Window, ledges
+
+    d = desktop
+    h = windows_setup(d)
+
+    def resize(width):
+        h.edges = ledges([Window(20, 50, 245, 50 + width, 475)], h.areas, h.size)
+
+    resize(600)
+    d.submit("Нейро, сядьте на окно", "both")
+    pair = d.performance
+    pair.advance(time.monotonic(), 4)
+    resize(270)
+    pair.advance(time.monotonic(), 0.05)
+    assert pair.active and abs(d.pets["neuro"].x() - d.pets["evil"].x()) >= h.size
+    resize(200)
+    pair.advance(time.monotonic(), 0.05)
+    assert not pair.active and set(h.rides) == {"neuro"}
+    assert "evil" in h.singles and not h.singles["evil"].path.anchor

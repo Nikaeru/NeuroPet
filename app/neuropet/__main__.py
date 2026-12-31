@@ -178,6 +178,24 @@ def main():
             desktop.submit("Закончить игру", "both")
             if desktop.busy or pair.live.biscuit or pair.live.board:
                 raise RuntimeError("Game cleanup failed")
+            from .ledges import Window, ledges
+
+            h = desktop.habitat
+            h.edges = ledges([Window(1, 100, 260, 700, 535)], h.areas, h.size)
+            desktop.submit("Сядьте на окно", "both")
+            if not pair.outing:
+                raise RuntimeError("No window scene")
+            pair.advance(time.monotonic(), pair.outing.start + 1)
+            if len(h.rides) != 2 or any(p.mode != "dangle" for p in desktop.pets.values()):
+                raise RuntimeError("Could not sit on a test window")
+            desktop.submit("Камень, ножницы, бумага", "both")
+            pair.advance(time.monotonic(), pair.outing.start + 2.35)
+            if not pair.board or any(p.mode != "rps" or p.pose_index < 67 for p in desktop.pets.values()):
+                raise RuntimeError("Hand reveal failed")
+            h.edges = []
+            pair.advance(time.monotonic(), 0.02)
+            if pair.active or pair.board or len(h.singles) != 2:
+                raise RuntimeError("Lost platform recovery failed")
             app.exit(0)
 
         def check_support():

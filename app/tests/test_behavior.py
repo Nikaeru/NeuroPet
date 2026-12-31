@@ -37,12 +37,12 @@ def test_styles_and_lead_follow_both_minds():
     assert choose_style(minds) == "care" and plan.lead(minds, "care") == "evil"
     for _ in range(40):
         plan.reset(100, Settings(), minds)
-        assert 165 <= plan.due <= 190
+        assert 130 <= plan.due <= 140
     a.energy = 60
     a.mood = 80
     for _ in range(40):
         plan.reset(100, Settings(), minds)
-        assert 140 <= plan.due <= 165
+        assert 120 <= plan.due <= 130
     a.sister = b.sister = 78
     assert choose_style(minds) == "team"
 

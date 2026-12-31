@@ -85,7 +85,7 @@ def test_stopping_and_addressing():
         assert 3 <= len(turns) <= 8
         assert all(t.en and t.ru and t.who != turns[i - 1].who for i, t in enumerate(turns) if i)
     plan.reset(100, Settings())
-    assert 140 <= plan.due <= 190 and plan.next() is None
+    assert 120 <= plan.due <= 140 and plan.next() is None
 
 
 def test_json():

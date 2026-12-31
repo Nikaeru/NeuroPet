@@ -150,7 +150,12 @@ def test_scene_variations_are_text_only_and_local(monkeypatch):
 
 
 def test_settings_migrate_default_once(tmp_path):
-    for old, new in [((120, 300), (40, 90)), ((55, 155), (55, 155))]:
+    for old, new in [
+        ((120, 300), (20, 40)),
+        ((40, 90), (20, 40)),
+        ((15, 30), (20, 30)),
+        ((55, 155), (55, 155)),
+    ]:
         (tmp_path / "settings.json").write_text(
             json.dumps(dict(zip(["interval_min", "interval_max"], old)))
         )

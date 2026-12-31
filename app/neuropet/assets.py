@@ -24,7 +24,15 @@ ACTIONS = {
     "listen": ("listenaction",),
     "blush": ("standingblush",),
     "sit_blush": ("sitblush",),
-    "sit": ("sit", "sitdown", "sitandfacemouse", "sitanddanglelegs"),
+    "sit": ("sit", "sitdown", "sitandfacemouse"),
+    "dangle": ("sitanddanglelegs",),
+    "legs_down": ("sitwithlegsdown",),
+    "creep": ("creep",),
+    "sprawl": ("sprawl",),
+    "yawn": ("yawnaction",),
+    "drowsy": ("drowsy",),
+    "asleep": ("asleep",),
+    "rps": ("rpsaction",),
     "sleep": ("liedown", "sleep", "lying"),
     "wink": ("wink", "blush"),
     "pat_high": ("pathigh",),
@@ -142,9 +150,11 @@ def frames(root: Path, who: str) -> dict[str, list[Pose]]:
             break
     # These are indexed strips, not ordinary looping animations. Keep an
     # incomplete pack from shifting a gesture onto frames from a later phase.
-    for label, count in (("want", 70), ("snack", 482), ("pat_high", 27)):
+    for label, count in (("want", 70), ("snack", 482), ("pat_high", 27), ("rps", 158)):
         if label in result and len(result[label]) != count:
             result.pop(label)
+    if "legs_down" in result and "dangle" not in result:
+        result["dangle"] = result["legs_down"]
     if "want" in result:
         strip = result.pop("want")
         result["reach"], result["beg"] = strip[48:54], strip[54:70]

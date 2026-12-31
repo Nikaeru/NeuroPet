@@ -103,9 +103,7 @@ class Mind:
         if self.wants_care:
             return "sit", random.uniform(2, 5), "annoyed" if self.irritation >= 35 else "neutral"
         lively = self.mood >= 68
-        mode = random.choices(
-            ["walk", "idle", "sit", "wink"], [2 + self.boredom / 24, 4, 3, 3 if lively else 1]
-        )[0]
+        mode = random.choices(["idle", "sit", "wink"], [4, 3, 3 if lively else 1])[0]
         return mode, random.uniform(2, 7), "happy" if lively else "neutral"
 
     def describe(self) -> str:

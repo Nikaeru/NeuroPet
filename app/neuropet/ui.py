@@ -41,6 +41,7 @@ from .activities import MENU
 from .behavior import STYLES, Mind
 from .desktop import ACCENT, PALE, robot
 from .media import audio_id, screen_id, wayland
+from .outings import WINDOW_MENU
 from .replies import PLAY_MENU
 from .state import NAMES, VISION_EDGES, VISION_TIMEOUT_RANGE, Settings, normalize
 
@@ -352,6 +353,9 @@ class Panel(QWidget):
         self.discussion_style.setToolTip("Как сёстрам вести разговор по вашей команде")
         quick = button("Команды")
         menu = QMenu(quick)
+        windows = menu.addMenu("Жизнь на окнах")
+        for text in WINDOW_MENU:
+            windows.addAction(text, lambda _=False, t=text: self.submit.emit(t, "both"))
         games = menu.addMenu("Игры с сёстрами")
         for text in PLAY_MENU:
             games.addAction(text, lambda _=False, t=text: self.submit.emit(t, "both"))
@@ -509,16 +513,27 @@ class Panel(QWidget):
                 }
             ),
         )
-        self.spin(f, "interval_min", "Пауза от", 15, 3600, " с")
-        self.spin(f, "interval_max", "Пауза до", 15, 3600, " с")
+        self.section(f, "Жизнь на рабочем столе")
+        self.add(f, "windows", "", QCheckBox("Площадки на окнах всех мониторов"))
+        self.add(f, "window_jumps", "", QCheckBox("Прыгать между окнами"))
+        f.addRow(
+            label(
+                "В Windows сёстры видят расположение окон без заголовков и снимков экрана. Перетащите фигурку, если она мешает."
+            )
+        )
+        self.spin(f, "solo_min", "Личная пауза от", 1, 3600, " с")
+        self.spin(f, "solo_max", "Личная пауза до", 1, 3600, " с")
         self.section(f, "Совместные действия")
+        self.spin(f, "interval_min", "Общая пауза от", 20, 3600, " с")
+        self.spin(f, "interval_max", "Общая пауза до", 20, 3600, " с")
+        self.add(f, "invitations", "", QCheckBox("Приглашать друг друга и обсуждать выбор"))
         self.add(f, "activities", "", QCheckBox("Прогулки, игры и жесты"))
         self.add(f, "cross_screens", "", QCheckBox("Переходить на соседний монитор"))
         self.add(f, "climbing", "", QCheckBox("Лазать по стенам и потолку"))
         self.add(f, "activity_voice", "", QCheckBox("Озвучивать совместные действия"))
         f.addRow(
             label(
-                "В обычном режиме сёстры чередуют две сцены и одну беседу. Пауза между событиями отсчитывается после их завершения. В режиме «Работа» используйте «Команды» в чате."
+                "У каждой сестры своё расписание. Общая сцена или разговор начнутся, когда обе свободны. В режиме «Работа» используйте «Команды» в чате."
             )
         )
         self.section(f, "Игры и прикосновения")

@@ -14,15 +14,17 @@ from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from . import addon, platforms
-from .activities import COMMANDS, MENU, pick_activity
+from .activities import COMMANDS, MENU
 from .ai import Provider, vision_error
 from .assets import Pack, discover
 from .behavior import STYLES, Mind, choose_style
 from .desktop import Pet, robot
 from .dialogue import ALIASES, Initiative, Line, expressive, other, prompt, recipient, response
+from .habitat import Habitat
 from .jobs import Jobs
 from .media import Player, Recorder, Vision, region_for, screen_id, vision_test_image, wayland
 from .observation import Reactions, screen_question
+from .outings import WINDOW_COMMANDS, WINDOW_MENU
 from .performance import Performance
 from .recordings import Recordings
 from .replies import PLAY_COMMANDS, PLAY_MENU
@@ -85,6 +87,7 @@ class DesktopApp(QObject):
         self.meter.cpu_percent()
         self.pets = {k: Pet(k) for k in NAMES}
         self.performance = Performance(self)
+        self.habitat = Habitat(self, smoke)
         self.panel = p = Panel()
         p.pack_changed(self.pack, self.cfg)
         p.voice_status(self.pack, self.cfg)
@@ -150,6 +153,9 @@ class DesktopApp(QObject):
         actions = self.menu.addMenu("Совместные действия")
         for text in MENU:
             actions.addAction(text, lambda _=False, t=text: self.submit(t, "both"))
+        windows = self.menu.addMenu("Жизнь на окнах")
+        for text in WINDOW_MENU:
+            windows.addAction(text, lambda _=False, t=text: self.submit(t, "both"))
         games = self.menu.addMenu("Игры с сёстрами")
         for text in PLAY_MENU:
             games.addAction(text, lambda _=False, t=text: self.submit(t, "both"))
@@ -192,7 +198,7 @@ class DesktopApp(QObject):
         self.plan.reset(self.last, self.cfg, self.minds)
         QGuiApplication.instance().screenRemoved.connect(self.recover)
         for screen in QGuiApplication.screens():
-            screen.availableGeometryChanged.connect(self.recover)
+            self.track_screen(screen)
         QGuiApplication.instance().screenAdded.connect(self.add_screen)
         self.welcome()
         self.show_minds()
@@ -207,12 +213,20 @@ class DesktopApp(QObject):
             status = "Голоса подключены. Нажмите «Поговорите вдвоём», чтобы послушать диалог."
         self.panel.status.setText(status if not self.cfg.chat[1] else "Готово")
 
-    def add_screen(self, screen):
+    def track_screen(self, screen):
         screen.availableGeometryChanged.connect(self.recover)
+        screen.geometryChanged.connect(self.recover)
+        screen.logicalDotsPerInchChanged.connect(self.recover)
+
+    def add_screen(self, screen):
+        self.track_screen(screen)
         self.recover()
 
     def recover(self, *_):
+        if self.closed:
+            return
         self.performance.stop()
+        self.habitat.reset()
         for pet in self.pets.values():
             pet.recover()
 
@@ -231,6 +245,7 @@ class DesktopApp(QObject):
         for pet in self.pets.values():
             pet.configure(self.cfg, self.pack, restore)
             pet.setVisible(self.cfg.mode != "game")
+        self.habitat.reset()
         self.animation.start(33 if self.cfg.profile == "eco" else 17)
         self.mute.setChecked(self.cfg.mode == "silent")
         self.panel.hush.setChecked(self.cfg.mode == "silent")
@@ -382,13 +397,15 @@ class DesktopApp(QObject):
         now = time.monotonic()
         dt = min(0.08, now - self.last)
         self.last = now
+        self.habitat.poll(now)
         if not self.performance.active:
             self.performance.live.watch(now)
         if self.performance.active:
             self.performance.advance(now, dt)
             return
         for k, pet in self.pets.items():
-            pet.tick(now, dt, self.minds[k], self.pets[other(k)], self.performance.paused)
+            if not self.habitat.advance(k, now, dt):
+                pet.tick(now, dt, self.minds[k], self.pets[other(k)], self.performance.paused)
 
     def load_minds(self) -> None:
         self.minds = {k: Mind(*self.memory.bond(k)) if self.cfg.memory else Mind() for k in NAMES}
@@ -399,7 +416,7 @@ class DesktopApp(QObject):
                 self.memory.save_bond(who, mind.affinity, mind.sister)
 
     def show_minds(self) -> None:
-        asleep = {k for k, pet in self.pets.items() if pet.mode == "sleep"}
+        asleep = {k for k, pet in self.pets.items() if pet.mode in ("sleep", "asleep")}
         self.panel.show_minds(self.minds, asleep, self.cfg.memory)
 
     def reset_bonds(self) -> None:
@@ -418,7 +435,14 @@ class DesktopApp(QObject):
 
     def stats(self):
         c = self.cfg
+        roofs = sum(e.side == "top" and e.span >= self.habitat.size for e in self.habitat.edges)
+        windows = (
+            (f"мест для двоих · {roofs}" if self.habitat.native else "нужна Windows 11")
+            if c.windows
+            else "выключены"
+        )
         lines = [
+            f"Площадки на окнах    {windows}",
             f"Чат    {c.chat[1] or 'локальные реплики'}",
             f"Последний ответ    {self.last_ai}",
             f"Озвучка    {self.last_voice}",
@@ -452,7 +476,7 @@ class DesktopApp(QObject):
                 "Первый запуск CPU может занять до 3 минут."
             )
         for k, pet in self.pets.items():
-            self.minds[k].tick(1, pet.mode == "sleep")
+            self.minds[k].tick(1, pet.mode in ("sleep", "asleep"))
         self.show_minds()
         if self.vision.active and (not self.vision.valid() or platforms.locked()):
             self.vision.pause()
@@ -474,20 +498,25 @@ class DesktopApp(QObject):
             or "vision_test" in self.jobs.jobs
             or self.panel.entry.text()
             or self.mic.source
-            or any(p.drag or p.pin is not None or p.mode == "sleep" for p in self.pets.values())
-            or all(m.energy < 18 for m in self.minds.values())
+            or any(p.drag or p.pin is not None for p in self.pets.values())
+            or self.performance.live.blocked
         ):
             return
-        if returned:
+        asleep = any(p.mode in ("sleep", "asleep") for p in self.pets.values())
+        if returned and not asleep:
             self.scope = "both"
             self.say_event(self.recordings.event(random.choice(list(NAMES)), "back"))
-        elif now >= self.plan.due and not self.performance.live.blocked:
+        elif now >= self.plan.due and not asleep:
+            if self.habitat.singles:
+                return
             if self.cfg.activities and not self.revisit and not wayland():
                 pair = self.performance
                 pair.slot = (pair.slot + 1) % 3
-                if pair.slot and pair.start(pick_activity(self.minds, pair.last_kind, self.cfg.climbing)):
+                if pair.slot and pair.automatic():
                     return
             self.discuss("", automatic=True)
+        else:
+            self.habitat.start_due(now)
 
     @property
     def history(self) -> list[dict[str, str]]:
@@ -511,6 +540,7 @@ class DesktopApp(QObject):
 
     def cancel_turn(self):
         self.performance.stop()
+        self.habitat.cancel()
         if "vision" in self.jobs.jobs:
             self.vision.previous = b""
             self.panel.vision_info.setText("Анализ прерван. Обзор остаётся включённым.")
@@ -534,6 +564,7 @@ class DesktopApp(QObject):
     def pause_pair(self, paused: bool):
         self.cancel_turn()
         self.performance.paused = paused
+        self.habitat.reset()
         self.panel.pause_pair.setChecked(paused)
         self.panel.pause_pair.setText("Продолжить" if paused else "Пауза")
         self.pause_action.setChecked(paused)
@@ -553,6 +584,9 @@ class DesktopApp(QObject):
         self.panel.status.setText("Только ответы в чате." if checked else "Снова можно разговаривать.")
 
     def react(self, who, event):
+        self.habitat.cancel(who)
+        if event == "drag" and not self.performance.paused and self.cfg.mode in ("normal", "work"):
+            self.habitat.drop(who)
         if event == "open":
             self.performance.stop()
             self.panel.open_chat(who)
@@ -638,6 +672,27 @@ class DesktopApp(QObject):
         if key in ("пауза", "продолжайте", "продолжить", "снять паузу"):
             self.pause_pair(key == "пауза")
             return True
+        if key in WINDOW_COMMANDS:
+            kind = WINDOW_COMMANDS[key]
+            if kind in ("off", "on", "down"):
+                if kind != "down":
+                    self.cfg.windows = kind == "on"
+                    self.panel.controls["windows"].setChecked(self.cfg.windows)
+                    self.habitat.reset()
+                    self.cfg.save(self.root)
+                if kind != "on" and not self.performance.paused:
+                    for k in NAMES:
+                        self.habitat.drop(k, floor=True)
+                self.panel.status.setText(
+                    {
+                        "off": "Площадки на окнах выключены.",
+                        "on": "Площадки на окнах включены.",
+                        "down": "Спускаемся на пол.",
+                    }[kind]
+                )
+            else:
+                self.performance.start(kind, selected if selected in NAMES else "")
+            return True
         if key in PLAY_COMMANDS:
             self.performance.live.start(PLAY_COMMANDS[key], time.monotonic())
             return True
@@ -667,6 +722,8 @@ class DesktopApp(QObject):
             action = actions[key]
             line = self.recordings.event(who, action if action in ("jump", "sit", "sleep") else "okay")
             for k in NAMES if selected == "both" else (who,):
+                if action in ("jump", "walk"):
+                    self.habitat.cancel(k, detach=True)
                 self.pets[k].action(actions[key], 5)
             self.say_event(Line(who, line.en, line.ru, "happy", actions[key]))
             return True

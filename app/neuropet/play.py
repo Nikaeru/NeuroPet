@@ -188,13 +188,14 @@ class Scoreboard(QLabel):
         remaining = game.remaining(now)
         if game.finished and self.last_view and not self.last_view[2]:
             return
+        self.display(a, b, remaining, area, game.winner)
+
+    def display(self, a: int, b: int, remaining: int, area: Area, winner: str) -> None:
         state = (a, b, remaining, area)
         if state == self.last_view:
             return
         self.last_view = state
-        self.title = (
-            f"{remaining} с" if remaining else f"Победила {NAMES[game.winner]}" if game.winner else "Ничья"
-        )
+        self.title = f"{remaining} с" if remaining else f"Победила {NAMES[winner]}" if winner else "Ничья"
         self.setText(f"Neuro {a} · {self.title} · {b} Evil")
         self.setFixedWidth(min(area.width, 348))
         self.update()
@@ -263,7 +264,8 @@ class Play:
             if (
                 not p.isVisible()
                 or (self.mode == "hover" and self.focus != k)
-                or p.mode in ("sleep", "jump")
+                or p.mode in ("sleep", "jump", "asleep")
+                or k in d.habitat.singles
                 or p.velocity != 0
                 or not p.area().contains(round(cursor[0]), round(cursor[1]))
             ):
@@ -334,6 +336,7 @@ class Play:
                 d.panel.status.setText("Для игры уменьшите размер персонажей.")
                 return
             players[k] = Runner(area, area.limit(center(p), p.size_px / 2), p.size_px, p.direction)
+        d.habitat.cancel(detach=True)
         self.until = now
         self.attention.clear()
         if command == "race":
@@ -373,6 +376,8 @@ class Play:
             and pet.area() == partner.area()
             and partner.pin is None
             and not partner.velocity
+            and partner.who not in d.habitat.rides
+            and partner.who not in d.habitat.singles
         ):
             x, _ = center(pet)
             px, _ = center(partner)
@@ -394,6 +399,8 @@ class Play:
             elif partner.mode == "walk":
                 partner.action("listen" if d.minds[self.focus].wants_care else "wink", 1.25, "happy")
         for k, p in d.pets.items():
+            if d.habitat.advance(k, now, dt):
+                continue
             if p.mode == "walk" and p is partner and self.companion and not p.velocity and p.pin is None:
                 p.render_frame(now)
                 if p.speaking:

@@ -44,8 +44,13 @@ class Settings:
     profile: str = "balanced"
     language_en: bool = False
     mode: str = "normal"
-    interval_min: int = 40
-    interval_max: int = 90
+    interval_min: int = 20
+    interval_max: int = 40
+    solo_min: int = 10
+    solo_max: int = 25
+    windows: bool = True
+    window_jumps: bool = True
+    invitations: bool = True
     activities: bool = True
     cross_screens: bool = True
     climbing: bool = True
@@ -95,7 +100,11 @@ class Settings:
         endpoint(self.cloud_url, True)
         if not 50 <= self.scale <= 200:
             self.scale = 100
-        if self.interval_min > self.interval_max:
+        self.interval_min = max(20, self.interval_min)
+        self.interval_max = max(20, self.interval_max)
+        self.solo_min = max(1, self.solo_min)
+        self.solo_max = max(1, self.solo_max)
+        if self.interval_min > self.interval_max or self.solo_min > self.solo_max:
             raise ValueError("Минимальный интервал должен быть меньше максимального.")
         if not VISION_TIMEOUT_RANGE[0] <= self.vision_timeout <= VISION_TIMEOUT_RANGE[1]:
             self.vision_timeout = VISION_TIMEOUT
@@ -107,9 +116,9 @@ class Settings:
         try:
             values = json.loads((root / "settings.json").read_text(encoding="utf-8"))
             # Migrate only the old default. New profiles can still choose 120–300.
-            if "activities" not in values and (values.get("interval_min"), values.get("interval_max")) == (
-                120,
-                300,
+            old = values.get("interval_min"), values.get("interval_max")
+            if ("activities" not in values and old == (120, 300)) or (
+                "solo_min" not in values and old == (40, 90)
             ):
                 values.pop("interval_min")
                 values.pop("interval_max")
